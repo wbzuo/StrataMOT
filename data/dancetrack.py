@@ -32,7 +32,11 @@ class DanceTrack(OneDataset):
         return
 
     def _get_sequence_names(self):
-        return os.listdir(os.path.join(self.data_dir, self.split))
+        split_dir = os.path.join(self.data_dir, self.split)
+        return sorted(
+            d for d in os.listdir(split_dir)
+            if not d.startswith(".") and os.path.isdir(os.path.join(split_dir, d))
+        )
 
     def _get_sequence_infos(self):
         sequence_names = self._get_sequence_names()

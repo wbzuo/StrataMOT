@@ -2,6 +2,7 @@
 # About: Submit or evaluate the model.
 
 import os
+import sys
 import time
 import torch
 import subprocess
@@ -284,7 +285,7 @@ def submit_and_evaluate_one_model(
                     "--PLOT_CURVES": "False",
                     "--TRACKERS_FOLDER": tracker_dir,
                 }
-                cmd = ["python", "TrackEval/scripts/run_mot_challenge.py"]
+                cmd = [sys.executable, "TrackEval/scripts/run_mot_challenge.py"]
             elif dataset in ["PersonPath22_Inference"]:
                 args = {
                     "--SPLIT_TO_EVAL": data_split,
@@ -299,7 +300,7 @@ def submit_and_evaluate_one_model(
                     "--TRACKER_SUB_FOLDER": "",
                     "--TRACKERS_TO_EVAL": "",
                 }
-                cmd = ["python", "TrackEval/scripts/run_person_path_22.py"]
+                cmd = [sys.executable, "TrackEval/scripts/run_person_path_22.py"]
             else:
                 raise NotImplementedError(
                     f"Do not support to eval the results for dataset '{dataset}' split '{data_split}'."

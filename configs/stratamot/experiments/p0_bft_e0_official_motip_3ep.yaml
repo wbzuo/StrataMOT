@@ -1,0 +1,6 @@
+# P0-2: Official MOTIP 3-epoch BFT baseline (run with official train.py).
+SUPER_CONFIG_PATH: ./configs/r50_deformable_detr_motip_bft.yaml
+EPOCHS: 3
+INFERENCE_SPLIT: val
+SAVE_CHECKPOINT_PER_EPOCH: 1
+OUTPUTS_DIR: ./outputs/stratamot/p0_bft_e0_official_motip_3ep

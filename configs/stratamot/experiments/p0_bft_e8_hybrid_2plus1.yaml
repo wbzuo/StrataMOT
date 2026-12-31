@@ -1,0 +1,6 @@
+# P0-3: Strict 2+1 Hybrid ablation (2ep Stage A + 1ep Stage B @ identical LR=1e-4).
+# Resume directly from E1's epoch_1_checkpoint.pth with --allow-stage-switch (or run standalone 3ep).
+SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_bft_e1_stageA_3ep.yaml
+RIDE_TRAIN_MODE: hybrid
+RIDE_PARALLEL_EPOCHS: 2
+OUTPUTS_DIR: ./outputs/stratamot/p0_bft_e8_hybrid_2plus1

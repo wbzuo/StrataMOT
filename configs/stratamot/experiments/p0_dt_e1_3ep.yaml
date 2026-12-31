@@ -1,0 +1,6 @@
+# P0-4: StrataMOT DanceTrack 3-epoch Stage A probe (unified 3ep budget).
+SUPER_CONFIG_PATH: ./configs/stratamot/dancetrack.yaml
+EPOCHS: 3
+RIDE_TRAIN_MODE: parallel
+RIDE_PARALLEL_EPOCHS: 3
+OUTPUTS_DIR: ./outputs/stratamot/p0_dt_e1_3ep

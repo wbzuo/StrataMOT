@@ -1,4 +1,42 @@
 # Root gitignore file
 
-# PyCharm
+# Python / build caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+/models/ops/build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# IDEs / editors
 .idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Local datasets, pretrained weights, run outputs, logs, and symlinks
+/datasets
+/pretrains
+/outputs
+/logs
+/runs
+wandb/
+.omx/
+/TrackEval/error_log.txt
+
+# Never track checkpoints, archives, or raw logs
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.log
+*.jsonl

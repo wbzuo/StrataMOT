@@ -299,8 +299,10 @@ class MultiColorJitter:
             images = self.color_jitter(images)
         elif isinstance(images, list):
             assert isinstance(images[0], Image.Image)
-            params = self.color_jitter._get_params([images[0]])
-            images = [self.color_jitter._transform(_, params=params) for _ in images]
+            get_params = getattr(self.color_jitter, "make_params", None) or self.color_jitter._get_params
+            apply_fn = getattr(self.color_jitter, "transform", None) or self.color_jitter._transform
+            params = get_params([images[0]])
+            images = [apply_fn(_, params=params) for _ in images]
         else:
             raise NotImplementedError(f"The input image type {type(images)} is not supported.")
         return images, annotations, metas
@@ -311,8 +313,10 @@ class MultiRandomPhotometricDistort:
         self.ramdom_photometric_distort = v2.RandomPhotometricDistort()
 
     def __call__(self, images, annotations, metas):
-        _params = self.ramdom_photometric_distort._get_params([images[0]])
-        images = [self.ramdom_photometric_distort._transform(_, _params) for _ in images]
+        get_params = getattr(self.ramdom_photometric_distort, "make_params", None) or self.ramdom_photometric_distort._get_params
+        apply_fn = getattr(self.ramdom_photometric_distort, "transform", None) or self.ramdom_photometric_distort._transform
+        _params = get_params([images[0]])
+        images = [apply_fn(_, _params) for _ in images]
         return images, annotations, metas
 
 
