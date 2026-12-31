@@ -13,6 +13,7 @@ import math
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 from torchvision.ops import roi_align
 
 
@@ -157,11 +158,13 @@ class PureVisualAppearanceHead(nn.Module):
         c4_dim: int = 1024,
         res_blocks: int = 0,
         proj_dim: int = 0,
+        use_checkpoint: bool = False,
     ):
         super().__init__()
         self.out_dim = int(out_dim)
         self.fpn_dim = int(fpn_dim)
         self.res_blocks = int(res_blocks)
+        self.use_checkpoint = bool(use_checkpoint)
         if self.res_blocks < 0:
             raise ValueError("res_blocks must be non-negative")
         raw_proj = int(proj_dim)
@@ -272,14 +275,108 @@ class PureVisualAppearanceHead(nn.Module):
             c2_i = c2[batch_index:batch_index + 1] if c2 is not None else None
             c3_i = c3[batch_index:batch_index + 1]
             c4_i = c4[batch_index:batch_index + 1]
-            fused = self.fuse_fpn(c3_i, c4_i, c2_i, return_gate=return_gate)
         else:
-            fused = self.fuse_fpn(c3, c4, c2, return_gate=return_gate)
+            c2_i, c3_i, c4_i = c2, c3, c4
+        if self.use_checkpoint and self.training and torch.is_grad_enabled() and c2_i is not None:
+            # Pass explicit backbone tensors (never closing over raw_outputs dict, which callers pop()).
+            def _fuse_ckpt(t_c2, t_c3, t_c4):
+                return self.fuse_fpn(t_c3, t_c4, t_c2, return_gate=return_gate)
+            fused = _grad_checkpoint(_fuse_ckpt, c2_i, c3_i, c4_i, use_reentrant=False)
+        else:
+            fused = self.fuse_fpn(c3_i, c4_i, c2_i, return_gate=return_gate)
         fpn, gate_2d = fused if return_gate else (fused, None)
         vhw = _resolve_hw(valid_hw, batch_index)
         phw = _resolve_hw(padded_hw, batch_index)
         emb = self.forward_from_fpn(fpn, boxes_cxcywh, vhw, phw, batch_index=0)
         return (emb, gate_2d) if return_gate else emb
+
+    def forward_batch(
+        self,
+        raw_outputs: dict,
+        boxes_list: list[torch.Tensor],
+        valid_hw_list: list[tuple[float, float]],
+        padded_hw,
+        batch_indices: list[int] | None = None,
+        *,
+        detach_backbone: bool = False,
+        fpn_chunk: int = 10,
+    ) -> list[torch.Tensor]:
+        """Batched pure-visual extraction across multiple frames in a chunk (bit-equivalent to per-frame forward)."""
+        del padded_hw
+        if not boxes_list:
+            return []
+        c2 = raw_outputs.get("backbone_c2")
+        c3 = raw_outputs["backbone_c3"]
+        c4 = raw_outputs["backbone_c4"]
+        if detach_backbone:
+            c2 = c2.detach() if c2 is not None else None
+            c3 = c3.detach()
+            c4 = c4.detach()
+        indices = list(range(len(boxes_list))) if batch_indices is None else [int(i) for i in batch_indices]
+        results: list[torch.Tensor | None] = [None] * len(boxes_list)
+        step = max(1, int(fpn_chunk))
+
+        for s0 in range(0, len(boxes_list), step):
+            sub_pos = list(range(s0, min(s0 + step, len(boxes_list))))
+            sub_idx = [indices[p] for p in sub_pos]
+            idx_t = torch.tensor(sub_idx, dtype=torch.long, device=c3.device)
+            c2_sub = c2.index_select(0, idx_t) if c2 is not None else None
+            c3_sub = c3.index_select(0, idx_t)
+            c4_sub = c4.index_select(0, idx_t)
+            fpn = self.fuse_fpn(c3_sub, c4_sub, c2_sub, return_gate=False)
+            fpn_h, fpn_w = fpn.shape[-2], fpn.shape[-1]
+
+            # Group frames sharing (vfh, vfw) so a video clip runs ONE roi_align + ONE proj MLP.
+            groups: dict[tuple[int, int], list[int]] = {}
+            for local_k, pos in enumerate(sub_pos):
+                if len(boxes_list[pos]) == 0:
+                    results[pos] = fpn.new_empty((0, self.out_dim), dtype=torch.float32)
+                    continue
+                vh, vw = valid_hw_list[pos]
+                sx = min(float(fpn_w), float(vw) / 4.0)
+                sy = min(float(fpn_h), float(vh) / 4.0)
+                vfh, vfw = max(1, math.ceil(sy)), max(1, math.ceil(sx))
+                groups.setdefault((vfh, vfw), []).append((local_k, pos, sx, sy))
+
+            for (vfh, vfw), members in groups.items():
+                local_ids = torch.tensor([m[0] for m in members], dtype=torch.long, device=fpn.device)
+                valid_fpn = fpn.index_select(0, local_ids)[:, :, :vfh, :vfw]
+                roi_parts = []
+                counts = []
+                for grp_i, (_, pos, sx, sy) in enumerate(members):
+                    boxes = boxes_list[pos].to(device=fpn.device, dtype=torch.float32)
+                    n = len(boxes)
+                    counts.append(n)
+                    cx, cy, bw, bh = boxes.unbind(-1)
+                    x1 = ((cx - 0.5 * bw) * sx).clamp(0.0, sx)
+                    y1 = ((cy - 0.5 * bh) * sy).clamp(0.0, sy)
+                    x2 = ((cx + 0.5 * bw) * sx).clamp(0.0, sx)
+                    y2 = ((cy + 0.5 * bh) * sy).clamp(0.0, sy)
+                    x2 = torch.maximum(x2, (x1 + 1e-3).clamp_max(sx))
+                    y2 = torch.maximum(y2, (y1 + 1e-3).clamp_max(sy))
+                    b_col = torch.full((n, 1), float(grp_i), dtype=torch.float32, device=fpn.device)
+                    roi_parts.append(torch.cat((b_col, torch.stack((x1, y1, x2, y2), dim=-1)), dim=-1))
+                rois = torch.cat(roi_parts, dim=0)
+                grid = roi_align(valid_fpn.float(), rois, output_size=(8, 8), spatial_scale=1.0, aligned=True)
+                if self.roi_res_blocks is not None:
+                    rb_dtype = self.roi_res_blocks[0].conv1.weight.dtype
+                    grid = self.roi_res_blocks(grid.to(dtype=rb_dtype)).float()
+                regions = (
+                    grid,
+                    grid[:, :, 0:4, 0:4],
+                    grid[:, :, 0:4, 4:8],
+                    grid[:, :, 4:8, 0:4],
+                    grid[:, :, 4:8, 4:8],
+                )
+                feats = []
+                for reg in regions:
+                    feats.append(reg.mean(dim=(-2, -1)))
+                    feats.append(reg.amax(dim=(-2, -1)))
+                proj_dtype = self.proj[0].weight.dtype
+                embs = F.normalize(self.proj(torch.cat(feats, dim=-1).to(dtype=proj_dtype)).float(), dim=-1)
+                for (_, pos, _, _), emb_slice in zip(members, embs.split(counts, dim=0)):
+                    results[pos] = emb_slice
+        return results
 
 
 InternalRoIReIDHead = PureVisualAppearanceHead

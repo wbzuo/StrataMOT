@@ -192,7 +192,7 @@ class UnifiedRelationalLayer(nn.Module):
             return det_nodes, track_nodes, pair_nodes
         if has_pairs:
             d, t = pairs.unbind(-1)
-            pair_nodes = self.refresh_norm(pair_nodes + self.refresh_d(det_nodes[d]) + self.refresh_t(track_nodes[t]))
+            pair_nodes = self.refresh_norm(pair_nodes + self.refresh_d(det_nodes)[d] + self.refresh_t(track_nodes)[t])
             pair_nodes = self.pair_norm(pair_nodes)
             pair_nodes = self.ffn_norm(pair_nodes + self.drop(self.ffn(pair_nodes)))
         else:

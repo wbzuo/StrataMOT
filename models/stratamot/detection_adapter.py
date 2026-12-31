@@ -54,12 +54,24 @@ def run_detector_with_backbone_feats(detector, samples, return_backbone_feats=Fa
     return out
 
 
+def resolve_max_detections(config, default=100):
+    """Resolve per-frame detection cap; inherits official DETR_NUM_QUERIES when RIDE_MAX_DETECTIONS is omitted."""
+    if config is not None:
+        val = config.get("RIDE_MAX_DETECTIONS")
+        if val is not None:
+            return int(val)
+        val = config.get("DETR_NUM_QUERIES")
+        if val is not None:
+            return int(val)
+    return None if default is None else int(default)
+
+
 class DetectionAdapter(nn.Module):
     def __init__(self, max_detections=100, score_threshold=0.3, config=None, detach_boxes_scores=False):
         super().__init__()
         self.motip_protocol = bool((config or {}).get("RIDE_MOTIP_PROTOCOL", False))
         if config is not None:
-            max_detections = config.get("RIDE_MAX_DETECTIONS", max_detections)
+            max_detections = resolve_max_detections(config, default=max_detections)
             score_threshold = config.get("DET_THRESH", score_threshold)
             detach_boxes_scores = config.get("RIDE_DETACH_DET_BOXES_SCORES", detach_boxes_scores)
         if max_detections < 1:

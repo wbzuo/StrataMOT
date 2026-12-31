@@ -21,7 +21,9 @@ import random
 import statistics
 import sys
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _SCRIPT_DIR]
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 

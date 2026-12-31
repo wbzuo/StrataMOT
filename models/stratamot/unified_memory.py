@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 from .dual_memory import DualTimescaleIdentityBank
-from .track_memory import TrackMemory, active_max_age
+from .track_memory import (
+    TrackMemory,
+    active_max_age,
+    resolve_assignment_protocol,
+    resolve_history_length,
+)
 from .track_updater import TrackUpdater
 
 
@@ -80,10 +85,10 @@ class UnifiedIdentityMemory:
     ) -> "UnifiedIdentityMemory":
         return cls(
             hidden_dim=int(cfg.get("RIDE_DIM", 256)),
-            history_length=int(cfg.get("RIDE_HISTORY_LENGTH", 29)),
+            history_length=resolve_history_length(cfg),
             max_age=active_max_age(cfg),
             strict_birth=bool(cfg.get("RIDE_MOTIP_PROTOCOL", False)),
-            protocol=cfg.get("RIDE_ASSIGNMENT_PROTOCOL", "hungarian"),
+            protocol=resolve_assignment_protocol(cfg),
             id_thresh=float(cfg.get("ID_THRESH", 0.2)),
             min_birth_score=float(cfg.get("NEWBORN_THRESH", 0.6)),
             bootstrap_empty=bool(cfg.get("RIDE_BOOTSTRAP_EMPTY", False)),

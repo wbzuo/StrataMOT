@@ -588,9 +588,9 @@ def test_ride_criterion_forward_batched_matches_per_stream_exact():
     for k in ref_losses:
         assert abs(float(ref_losses[k].detach()) - float(bat_rec[k].detach())) < 1e-5, f"mismatch in {k}"
     for rg, bg in zip(ref_grads, bat_grads):
-        rg_c = torch.where(torch.isfinite(rg), rg, torch.zeros_like(rg))
-        bg_c = torch.where(torch.isfinite(bg), bg, torch.zeros_like(bg))
-        assert (rg_c - bg_c).abs().max().item() < 1e-5
+        assert torch.isfinite(rg).all(), "non-finite reference gradient detected"
+        assert torch.isfinite(bg).all(), "non-finite batched gradient detected"
+        assert (rg - bg).abs().max().item() < 1e-5
 
 
 def test_real_set_criterion_full_clip_norm_and_unified_matcher():
@@ -846,5 +846,367 @@ def test_official_trajectory_consumption_in_parallel_engine():
     assert torch.allclose(traj["obs_feat"][2, 2], torch.full((dim,), 2.0))
     assert torch.allclose(traj["obs_feat"][3, 2], torch.full((dim,), 1.0))
     assert traj["switch_count"] == 2
+
+
+def test_grouped_pair_history_cross_attn_exact_parity():
+    """Verify degree-bucketed track-grouped pair history matches naive edge-expanded einsum (forward + all grads)."""
+    from models.stratamot.model import OursTracker
+
+    torch.manual_seed(123)
+    dim, heads, hist_k = 32, 4, 12
+    cfg = dict(
+        RIDE_DIM=dim, RIDE_HEADS=heads, RIDE_FFN_DIM=64, RIDE_TEMPORAL_LAYERS=1, RIDE_DECODER_LAYERS=1,
+        RIDE_DECODER_HISTORY=False,
+        RIDE_PAIR_HISTORY_CROSS_ATTN=True, RIDE_MEMORY_CLEAN_ANCHOR=True, RIDE_MEMORY_READ_QUALITY=True,
+    )
+    model = OursTracker(detector=None, config=cfg).train()
+    with torch.no_grad():
+        model.pair_hist_out.weight.normal_(std=0.1)
+        model.pair_hist_out.bias.normal_(std=0.05)
+        model.temporal_encoder.quality_bias.weight.normal_(std=0.1)
+
+    m, n = 20, 45
+    degrees = [0, 1, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 20, 25, 29, 0, 33, 41]
+    di_l, ti_l = [], []
+    for t_id, deg in enumerate(degrees):
+        for k_i in range(deg):
+            di_l.append((t_id * 7 + k_i) % n)
+            ti_l.append(t_id)
+    perm_e = torch.randperm(len(di_l))
+    di = torch.tensor(di_l, dtype=torch.long)[perm_e]
+    ti = torch.tensor(ti_l, dtype=torch.long)[perm_e]
+    num_e = len(di)
+
+    d_base = torch.randn(n, dim)
+    h_base = torch.randn(num_e, dim)
+    feats_base = torch.randn(m, hist_k, dim)
+    masks = torch.zeros(m, hist_k, dtype=torch.bool)
+    masks[:, -3:] = True
+    masks[2, :] = True
+    times = torch.arange(hist_k, dtype=torch.float32)[None, :].expand(m, hist_k).clone()
+    ct = torch.full((m,), float(hist_k + 2))
+    quals = torch.randn(m, hist_k, 7)
+    anc_feat_base = torch.randn(m, dim)
+    anc_time = torch.full((m,), 1.0)
+    anc_valid = torch.ones(m, dtype=torch.bool)
+    anc_valid[4] = False
+    anc_qual = torch.randn(m, 7)
+
+    def _naive_ref(d_, h_, f_, af_):
+        valid_row = (~masks).any(-1)
+        safe_masks = masks.clone()
+        safe_masks[~valid_row, 0] = False
+        history = f_.masked_fill(masks[..., None], 0)
+        delta = (ct[:, None] - times).clamp_min(0.0)
+        k_raw = (history + model.temporal_encoder.time(torch.log1p(delta)[..., None])).masked_fill(masks[..., None], 0)
+        v_raw = history
+        anc_k = af_ + model.temporal_encoder.time(torch.log1p((ct - anc_time).clamp_min(0.0))[:, None])
+        anc_m = ~(anc_valid & valid_row)
+        k_raw = torch.cat((k_raw, anc_k.masked_fill(anc_m[:, None], 0)[:, None, :]), dim=1)
+        v_raw = torch.cat((v_raw, af_.masked_fill(anc_m[:, None], 0)[:, None, :]), dim=1)
+        sm = torch.cat((safe_masks, anc_m[:, None]), dim=1)
+        qs = torch.cat((quals, anc_qual[:, None, :]), dim=1)
+        nh, hd = heads, dim // heads
+        k_p = model.pair_hist_k(k_raw).reshape(m, hist_k + 1, nh, hd)
+        v_p = model.pair_hist_v(v_raw).reshape(m, hist_k + 1, nh, hd)
+        qb = model.temporal_encoder.quality_bias(qs).float().clamp(-6.0, 2.0).permute(0, 2, 1)
+        q_e = model.pair_hist_q(torch.cat((d_[di], h_), dim=-1)).reshape(num_e, nh, hd)
+        logits = torch.einsum("ehd,ekhd->ehk", q_e.float(), k_p[ti].float()) * (hd ** -0.5) + qb[ti]
+        attn = logits.masked_fill(sm[ti][:, None, :], -torch.inf).softmax(dim=-1) * valid_row[ti].float()[:, None, None]
+        ctx = torch.einsum("ehk,ekhd->ehd", attn, v_p[ti].float()).reshape(num_e, dim)
+        return h_ + model.pair_hist_out(model.pair_hist_norm(ctx))
+
+    loss_weights = torch.randn(num_e, dim)
+
+    def _run_case(fn):
+        model.zero_grad(set_to_none=True)
+        d_t = d_base.clone().requires_grad_(True)
+        h_t = h_base.clone().requires_grad_(True)
+        f_t = feats_base.clone().requires_grad_(True)
+        af_t = anc_feat_base.clone().requires_grad_(True)
+        out = fn(d_t, h_t, f_t, af_t)
+        loss = (out * loss_weights).sum()
+        loss.backward()
+        p_grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+        return out.detach(), (d_t.grad.detach(), h_t.grad.detach(), f_t.grad.detach(), af_t.grad.detach()), p_grads
+
+    ref_out, ref_in_g, ref_p_g = _run_case(_naive_ref)
+    for use_ckpt in (False, True):
+        model.config["RIDE_PAIR_HIST_CKPT"] = use_ckpt
+        def _grouped(d_, h_, f_, af_):
+            mem = dict(
+                queries=torch.zeros(m, dim), features=f_, masks=masks, times=times, current_time=ct,
+                qualities=quals, anchor_features=af_, anchor_times=anc_time, anchor_valid=anc_valid,
+                anchor_qualities=anc_qual, all_valid=False,
+            )
+            return model._apply_pair_history_cross_attn(d_, h_, di, ti, mem)
+
+        out, in_g, p_g = _run_case(_grouped)
+        assert torch.isfinite(out).all()
+        assert (out - ref_out).abs().max().item() < 1e-5
+        for g1, g2 in zip(in_g, ref_in_g):
+            assert torch.isfinite(g1).all()
+            assert (g1 - g2).abs().max().item() < 1e-5
+        assert p_g.keys() == ref_p_g.keys()
+        for name in ref_p_g:
+            assert torch.isfinite(p_g[name]).all(), f"non-finite grad in {name}"
+            assert (p_g[name] - ref_p_g[name]).abs().max().item() < 1e-4, f"grad mismatch in {name}"
+
+
+def test_roi_reid_checkpoint_parity_after_pop():
+    """Verify RIDE_ROI_REID_CKPT=True matches False exactly even after caller pops backbone features."""
+    from models.stratamot.appearance import PureVisualAppearanceHead
+
+    torch.manual_seed(321)
+    head_ref = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c2_dim=16, c3_dim=32, c4_dim=64, use_checkpoint=False).train()
+    head_ck = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c2_dim=16, c3_dim=32, c4_dim=64, use_checkpoint=True).train()
+    head_ck.load_state_dict(head_ref.state_dict())
+
+    c2_0 = torch.randn(1, 16, 16, 16)
+    c3_0 = torch.randn(1, 32, 8, 8)
+    c4_0 = torch.randn(1, 64, 4, 4)
+    boxes = torch.tensor([[0.3, 0.3, 0.2, 0.2], [0.7, 0.6, 0.25, 0.3]], dtype=torch.float32)
+
+    def _run(head):
+        head.zero_grad(set_to_none=True)
+        c2 = c2_0.clone().requires_grad_(True)
+        c3 = c3_0.clone().requires_grad_(True)
+        c4 = c4_0.clone().requires_grad_(True)
+        raw = {"backbone_c2": c2, "backbone_c3": c3, "backbone_c4": c4}
+        emb, gate = head(raw, boxes, valid_hw=(64, 64), padded_hw=(64, 64), return_gate=True)
+        for bk in ("backbone_c2", "backbone_c3", "backbone_c4"):
+            raw.pop(bk, None)
+        loss = (emb ** 2).sum() + gate.mean()
+        loss.backward()
+        return emb.detach(), gate.detach(), (c2.grad.detach(), c3.grad.detach(), c4.grad.detach()), {
+            n: p.grad.detach().clone() for n, p in head.named_parameters() if p.grad is not None
+        }
+
+    e1, g1, in1, p1 = _run(head_ref)
+    e2, g2, in2, p2 = _run(head_ck)
+    assert (e1 - e2).abs().max().item() < 1e-6
+    assert (g1 - g2).abs().max().item() < 1e-6
+    for a, b in zip(in1, in2):
+        assert torch.isfinite(b).all()
+        assert (a - b).abs().max().item() < 1e-5
+    for k in p1:
+        assert torch.isfinite(p2[k]).all()
+        assert (p1[k] - p2[k]).abs().max().item() < 1e-5
+
+
+def test_unified_decoder_and_coarse_geom_ckpt_parity():
+    """Verify unified RIDE_DECODER_CKPT_EDGE_THRESH=1 + RIDE_COARSE_GEOM_CKPT match uncheckpointed grads."""
+    from models.stratamot.model import OursTracker
+
+    torch.manual_seed(456)
+    dim = 32
+    cfg_base = dict(
+        RIDE_DIM=dim, RIDE_HEADS=4, RIDE_FFN_DIM=64, RIDE_TEMPORAL_LAYERS=1, RIDE_TEMPORAL_FFN_DIM=64,
+        RIDE_DECODER_LAYERS=2, RIDE_DECODER_NODE_HEADS=4, RIDE_DECODER_NODE_FFN_DIM=64,
+        RIDE_DECODER_NODE_SELF_ATTN=True, RIDE_PAIR_HISTORY_CROSS_ATTN=True,
+        RIDE_DECODER_HISTORY=False, RIDE_URAD_COMP_HEAD=True,
+        RIDE_USE_MOTION_VARIANCE=False, RIDE_USE_MOTION_REFINEMENT=False,
+        RIDE_DECODER_CKPT_EDGE_THRESH=0, RIDE_COARSE_GEOM_CKPT=False,
+    )
+    cfg_ckpt = dict(cfg_base, RIDE_DECODER_CKPT_EDGE_THRESH=1, RIDE_COARSE_GEOM_CKPT=True)
+    m_base = OursTracker(detector=None, config=cfg_base).train()
+    m_ckpt = OursTracker(detector=None, config=cfg_ckpt).train()
+    m_ckpt.load_state_dict(m_base.state_dict())
+
+    det_counts, trk_counts = [5, 4], [4, 3]
+    n_tot, m_tot, k_len = sum(det_counts), sum(trk_counts), 6
+    df = torch.randn(n_tot, dim)
+    db = torch.rand(n_tot, 4).clamp(0.1, 0.9)
+    ds = torch.rand(n_tot).clamp(0.3, 0.95)
+    mem = dict(
+        queries=torch.randn(m_tot, dim),
+        features=torch.randn(m_tot, k_len, dim),
+        boxes=torch.rand(m_tot, k_len, 4).clamp(0.1, 0.9),
+        times=torch.arange(k_len, dtype=torch.float32)[None, :].expand(m_tot, k_len).clone(),
+        qualities=torch.rand(m_tot, k_len, 7),
+        masks=torch.zeros(m_tot, k_len, dtype=torch.bool),
+        ages=torch.ones(m_tot),
+        visibility=torch.ones(m_tot),
+        velocities=torch.zeros(m_tot, 4),
+        current_time=torch.full((m_tot,), float(k_len)),
+        all_valid=True,
+    )
+
+    def _run_batched(m_):
+        m_.zero_grad(set_to_none=True)
+        out = m_.forward_batched_frames(df, db, ds, mem, det_counts=det_counts, track_counts=trk_counts)
+        a = out["assoc_pad"]
+        loss = a[torch.isfinite(a)].sum() + out["birth_logits"].sum() + out["miss_logits"].sum()
+        loss.backward()
+        return loss.detach(), {n: p.grad.detach().clone() for n, p in m_.named_parameters() if p.grad is not None}
+
+    l1, g1 = _run_batched(m_base)
+    l2, g2 = _run_batched(m_ckpt)
+    assert abs(float(l1) - float(l2)) < 1e-5
+    assert g1.keys() == g2.keys()
+    for k in g1:
+        assert torch.isfinite(g2[k]).all(), f"non-finite grad in {k}"
+        assert (g1[k] - g2[k]).abs().max().item() < 1e-5, f"grad mismatch in {k}"
+
+
+def test_official_motip_detr_order_and_auto_chunking():
+    """Verify official MOTIP no_grad-first DETR execution, auto-chunking, and default full-window decoding."""
+    import random
+    from tools.stratamot.engine import resolve_detr_context_chunk, resolve_detr_grad_chunk
+    from tools.stratamot.parallel_engine import _run_parallel_detr
+
+    assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5}, num_frames=26, batch_size=1) == 20
+    assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 0}, num_frames=26, batch_size=1) == 26
+    assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5, "RIDE_CONTEXT_DETR_CHUNK": 10}, num_frames=26) == 10
+    assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5}, total_grad_frames=4) == 0
+    assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5}, total_grad_frames=6) == 5
+    assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5, "RIDE_DETR_GRAD_CHUNK": 2}, total_grad_frames=4) == 2
+
+    torch.manual_seed(0)
+    random.seed(0)
+    dim = 32
+    calls = []
+
+    class _OrderSpyDetector(_DummyDetector):
+        def forward(self, nested):
+            calls.append((torch.is_grad_enabled(), int(nested.tensors.shape[0])))
+            return super().forward(nested)
+
+    cfg = _full_aligned_cfg(
+        RIDE_DIM=dim, DETR_NUM_TRAIN_FRAMES=2, DETR_NUM_CHECKPOINT_FRAMES=2,
+        RIDE_USE_ROI_REID=False, RIDE_USE_PAIR_REID=False, RIDE_PARALLEL_GROUPS=2,
+    )
+    cfg.pop("RIDE_CONTEXT_DETR_CHUNK", None)
+    cfg.pop("RIDE_DETR_GRAD_CHUNK", None)
+    cfg.pop("RIDE_PARALLEL_FRAME_CHUNK", None)
+
+    model = OursTracker(detector=_OrderSpyDetector(dim=dim), config=cfg, hidden_dim=dim).train()
+    det_crit = _DummyDetCriterion()
+    b, t_len = 1, 6
+    imgs = torch.randn(b, t_len, 3, 16, 16)
+    masks = torch.zeros(b, t_len, 16, 16, dtype=torch.bool)
+    anns = [[{
+        "bbox": torch.tensor([[0.3, 0.3, 0.25, 0.25], [0.7, 0.7, 0.2, 0.2]]),
+        "id": torch.tensor([1, 2], dtype=torch.long),
+        "category": torch.zeros(2, dtype=torch.long),
+    } for _ in range(t_len)]]
+    metas = [[{"frame_idx": 1 + 2 * t, "is_static": False} for t in range(t_len)]]
+    batch = dict(images=NestedTensor(imgs, masks), annotations=anns, metas=metas)
+    total = next(model.parameters()).reshape(-1)[0] * 0.0
+    metrics = {}
+    _run_parallel_detr(model, batch, det_crit, cfg, total=total, metrics=metrics)
+    # T=6, grad=2, nograd=4, DETR_NUM_CHECKPOINT_FRAMES=2 => no_grad chunk=8 (1 call of 4) FIRST, grad=2 SECOND.
+    assert calls == [(False, 4), (True, 2)], f"Unexpected DETR call order/sizes: {calls}"
+
+    # Verify default full-window decoding runs all B*G*T streams in a single batched pass.
+    dec_batch_sizes = []
+    orig_fwd = model.forward_batched_frames
+
+    def _spy_batched(*args, **kwargs):
+        dec_batch_sizes.append(len(kwargs["det_counts"]))
+        return orig_fwd(*args, **kwargs)
+
+    model.forward_batched_frames = _spy_batched
+    crit = RIDECriterion(cfg)
+    compute_clip_parallel(model, batch, det_crit, crit, cfg, run_diagnostics=False)
+    assert dec_batch_sizes == [1 * 2 * 6], f"Expected single full-window decode of 12 streams, got {dec_batch_sizes}"
+
+
+def test_official_config_fallback_and_checkpoint_compat():
+    """Verify official key inheritance and backward compatibility of validate_model_config."""
+    from models.stratamot.detection_adapter import DetectionAdapter, resolve_max_detections
+    from models.stratamot.track_memory import resolve_assignment_protocol, resolve_history_length
+    from models.stratamot.unified_memory import UnifiedIdentityMemory
+    from tools.stratamot.build import load_config, validate_model_config
+
+    for ds, expected_h in (("bft", 19), ("dancetrack", 29), ("sportsmot", 59)):
+        cfg = load_config(f"configs/stratamot/{ds}.yaml")
+        assert resolve_history_length(cfg) == expected_h
+        assert resolve_max_detections(cfg) == 300
+        assert resolve_assignment_protocol(cfg) == "hungarian"
+        assert DetectionAdapter(config=cfg).max_detections == 300
+        mem = UnifiedIdentityMemory.from_config(cfg)
+        assert mem.active.history_length == expected_h
+        assert mem.updater.assignment.protocol == "hungarian"
+        old_ckpt_cfg = dict(cfg, RIDE_HISTORY_LENGTH=expected_h, RIDE_MAX_DETECTIONS=300)
+        validate_model_config(old_ckpt_cfg, cfg)
+        obj_cfg = load_config(f"configs/stratamot/{ds}_object_max.yaml")
+        assert resolve_assignment_protocol(obj_cfg) == "object-max"
+
+    slim_dt = load_config("configs/stratamot/dancetrack.yaml")
+    override_cfg = dict(slim_dt, RIDE_HISTORY_LENGTH=15, RIDE_MAX_DETECTIONS=120, RIDE_ASSIGNMENT_PROTOCOL="object-max")
+    assert resolve_history_length(override_cfg) == 15
+    assert resolve_max_detections(override_cfg) == 120
+    assert resolve_assignment_protocol(override_cfg) == "object-max"
+
+    old_dt = dict(slim_dt, RIDE_HISTORY_LENGTH=29, RIDE_MAX_DETECTIONS=300)
+    bad_cfg = dict(slim_dt, MISS_TOLERANCE=20)
+    try:
+        validate_model_config(old_dt, bad_cfg)
+        raise AssertionError("Expected ValueError on mismatched effective history length")
+    except ValueError as exc:
+        assert "RIDE_HISTORY_LENGTH" in str(exc)
+
+
+def test_batched_roi_reid_and_packed_rollout_exact_parity():
+    """Verify batched RoI-ReID forward_batch and packed sync-free rollout match per-frame references."""
+    from models.stratamot.appearance import PureVisualAppearanceHead
+
+    torch.manual_seed(17)
+    head = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c2_dim=16, c3_dim=32, c4_dim=64).eval()
+    raw = {
+        "backbone_c2": torch.randn(4, 16, 16, 20),
+        "backbone_c3": torch.randn(4, 32, 8, 10),
+        "backbone_c4": torch.randn(4, 64, 4, 5),
+    }
+    boxes_l = [torch.rand(n, 4).clamp(0.1, 0.9) for n in (3, 5, 2)]
+    vhw_l = [(60.0, 76.0), (60.0, 76.0), (48.0, 64.0)]
+    slots = [0, 2, 3]
+    with torch.no_grad():
+        batched = head.forward_batch(raw, boxes_l, vhw_l, (64, 80), batch_indices=slots, fpn_chunk=2)
+        for pos, (slot, boxes, vhw) in enumerate(zip(slots, boxes_l, vhw_l)):
+            ref = head(raw, boxes, vhw, (64, 80), batch_index=slot)
+            assert (batched[pos] - ref).abs().max().item() < 1e-5
+
+    # Verify return_packed=True matches return_packed=False snapshots and gradients identically.
+    cfg = _full_aligned_cfg(MISS_TOLERANCE=3, RIDE_HISTORY_LENGTH=4, RIDE_ANCHOR_GRACE_FRAMES=2.0, RIDE_ANCHOR_HALFLIFE=2.0)
+    m1 = OursTracker(config=cfg, hidden_dim=32).train()
+    m2 = OursTracker(config=cfg, hidden_dim=32).train()
+    m2.load_state_dict(m1.state_dict())
+    num_u, t_len, dim = 6, 8, 32
+    present = torch.tensor([
+        [1, 1, 1, 1, 0, 1, 1, 1],
+        [0, 1, 1, 0, 0, 0, 1, 1],
+        [1, 0, 1, 1, 1, 1, 1, 1],
+        [1, 1, 0, 1, 1, 1, 0, 1],
+        [0, 0, 0, 1, 1, 1, 1, 1],
+        [1, 1, 1, 1, 1, 1, 1, 1],
+    ], dtype=torch.bool)
+    f_base = torch.randn(num_u, t_len, dim, requires_grad=True)
+    f_pack = f_base.detach().clone().requires_grad_(True)
+    boxes = torch.rand(num_u, t_len, 4).clamp(0.15, 0.85)
+    scores = torch.rand(num_u, t_len).clamp(0.5, 0.99)
+    miou = torch.rand(num_u, t_len).clamp(0.0, 0.5)
+    ft = torch.tensor([1.0, 2.0, 3.0, 5.0, 6.0, 10.0, 11.0, 12.0])[None].expand(num_u, t_len)
+    tbg = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long)
+    tgt = torch.tensor([1, 2, 3, 1, 2, 3], dtype=torch.long)
+
+    traj1 = dict(num_groups=2, num_bg=2, num_u=num_u, track_b=torch.zeros(num_u, dtype=torch.long),
+                 track_bg=tbg, track_gt=tgt, obs_valid=present, obs_feat=f_base, obs_box=boxes,
+                 obs_score=scores, obs_max_iou=miou, frame_times=ft)
+    traj2 = dict(traj1, obs_feat=f_pack)
+    snaps, mh1 = rollout_decoupled_memory(m1, traj1, cfg, return_packed=False)
+    packed, mh2 = rollout_decoupled_memory(m2, traj2, cfg, return_packed=True)
+    assert mh1 == mh2
+    loss1 = sum(s["queries"].sum() + s["features"].sum() + s["anchor_features"].sum() for s in snaps if s is not None)
+    loss2 = packed["mem"]["queries"].sum() + packed["mem"]["features"].sum() + packed["mem"]["anchor_features"].sum()
+    assert abs(float(loss1) - float(loss2)) < 1e-4
+    loss1.backward()
+    loss2.backward()
+    assert torch.isfinite(f_pack.grad).all()
+    assert (f_base.grad - f_pack.grad).abs().max().item() < 1e-5
+
+
+
 
 

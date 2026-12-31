@@ -12,6 +12,27 @@ def active_max_age(config):
     return tolerance - 1 if config.get("RIDE_MOTIP_PROTOCOL", False) else tolerance
 
 
+def resolve_history_length(config, default=29):
+    """Resolve L2 history window length; inherits active_max_age(config) when MISS_TOLERANCE is set."""
+    explicit = config.get("RIDE_HISTORY_LENGTH")
+    if explicit is not None:
+        return int(explicit)
+    if config.get("MISS_TOLERANCE") is not None:
+        return max(1, int(active_max_age(config)))
+    return None if default is None else int(default)
+
+
+def resolve_assignment_protocol(config, default="hungarian"):
+    """Resolve assignment protocol; prefers RIDE_ASSIGNMENT_PROTOCOL, else official ASSIGNMENT_PROTOCOL."""
+    val = config.get("RIDE_ASSIGNMENT_PROTOCOL")
+    if val is not None:
+        return str(val)
+    val = config.get("ASSIGNMENT_PROTOCOL")
+    if val is not None:
+        return str(val)
+    return None if default is None else str(default)
+
+
 def last_valid_indices(masks: torch.Tensor) -> torch.Tensor:
     """Return index of the latest valid (unmasked) observation slot per track, clamped >= 0."""
     m, k = masks.shape

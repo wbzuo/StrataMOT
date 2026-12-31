@@ -104,7 +104,9 @@ def select_sequences(available, requested=None):
 
 
 def inference_settings(config, dormant_enabled):
-    assignment = config.get("RIDE_ASSIGNMENT_PROTOCOL", "hungarian")
+    from models.stratamot.track_memory import resolve_assignment_protocol
+
+    assignment = resolve_assignment_protocol(config)
     return {
         "motip_protocol": bool(config.get("RIDE_MOTIP_PROTOCOL", False)),
         "assignment_protocol": assignment,
@@ -184,13 +186,13 @@ def run_sequence(model, adapter, updater, sequence_dataset, config, device, dest
                  max_frames=None, num_workers=0):
     import torch
     from models.stratamot.detection_adapter import run_detector_with_backbone_feats
-    from models.stratamot.track_memory import TrackMemory, active_max_age
+    from models.stratamot.track_memory import TrackMemory, active_max_age, resolve_history_length
     from tools.stratamot.dormant_bank import build_dormant_bank
 
     dormant_bank = build_dormant_bank(config)
     memory = TrackMemory(
         hidden_dim=int(config.get("RIDE_DIM", config.get("FEATURE_DIM", 256))),
-        history_length=int(config.get("RIDE_HISTORY_LENGTH", 29)),
+        history_length=resolve_history_length(config),
         max_age=active_max_age(config),
         dormant_bank=dormant_bank,
         anchor_grace_frames=float(config.get("RIDE_ANCHOR_GRACE_FRAMES", 0.0)),
@@ -245,6 +247,7 @@ def main(argv=None):
     import torch
     from data.seq_dataset import SeqDataset
     from models.stratamot.detection_adapter import DetectionAdapter, run_detector_with_backbone_feats
+    from models.stratamot.track_memory import resolve_assignment_protocol
     from models.stratamot.track_updater import TrackUpdater
     from tools.stratamot.build import build_model, load_config, load_ours_state_dict, validate_model_config
 
@@ -294,7 +297,7 @@ def main(argv=None):
         min_birth_score=float(config.get("NEWBORN_THRESH", 0.6)),
         bootstrap_empty=config["RIDE_BOOTSTRAP_EMPTY"],
         strict_birth=bool(config.get("RIDE_MOTIP_PROTOCOL", False)),
-        protocol=config.get("RIDE_ASSIGNMENT_PROTOCOL", "hungarian"),
+        protocol=resolve_assignment_protocol(config),
         id_thresh=float(config.get("ID_THRESH", 0.2)),
         velocity_ema=float(config.get("RIDE_VELOCITY_EMA", 1.0)),
     )

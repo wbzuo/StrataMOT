@@ -5,6 +5,7 @@ are returned to the model or used to modify its candidate set or memory.
 """
 import torch
 from models.stratamot.assignment import StructuredAssignment
+from models.stratamot.track_memory import resolve_assignment_protocol
 
 
 def _bidirectional_mask(scores, k):
@@ -112,7 +113,7 @@ def identity_diagnostics(outputs, det_ids, track_gt_ids, det_scores=None, min_bi
     decoded_outputs = dict(outputs, assoc_logits=assoc.masked_fill(~natural, -torch.inf))
     decoded = StructuredAssignment(
         min_birth_score=min_birth_score, strict_birth=strict,
-        protocol=config.get("RIDE_ASSIGNMENT_PROTOCOL", "hungarian"),
+        protocol=resolve_assignment_protocol(config),
         id_thresh=float(config.get("ID_THRESH", 0.2)),
     )(decoded_outputs, det_scores=det_scores)
     assigned = torch.full((n,),-1,dtype=torch.long,device=device)

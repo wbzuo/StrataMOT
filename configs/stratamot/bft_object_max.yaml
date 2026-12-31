@@ -1,3 +1,3 @@
 SUPER_CONFIG_PATH: ./configs/stratamot/bft.yaml
-RIDE_ASSIGNMENT_PROTOCOL: object-max
+ASSIGNMENT_PROTOCOL: object-max
 ID_THRESH: 0.2

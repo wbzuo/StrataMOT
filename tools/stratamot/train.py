@@ -482,13 +482,37 @@ def main():
         runtime_keys = {"DEVICE", "OUTPUTS_DIR", "PREFETCH_FACTOR", "EPOCHS",
                         "RIDE_CPU_THREADS", "SUPER_CONFIG_PATH",
                         "RIDE_DIAGNOSTICS_INTERVAL", "RIDE_CONTEXT_DETR_CHUNK", "RIDE_DETR_GRAD_CHUNK",
-                        "RIDE_PARALLEL_FRAME_CHUNK", "RIDE_BALANCE_LOAD", "RIDE_EVAL_AFTER_EPOCH",
+                        "RIDE_PARALLEL_FRAME_CHUNK", "RIDE_DECODER_CKPT_EDGE_THRESH",
+                        "RIDE_PAIR_HIST_CKPT", "RIDE_ROI_REID_CKPT", "RIDE_COARSE_GEOM_CKPT",
+                        "RIDE_FUSED_ADAMW", "RIDE_BALANCE_LOAD", "RIDE_EVAL_AFTER_EPOCH",
                         "RIDE_EVAL_TEST_CONFIG", "RIDE_EVAL_VAL_GPUS", "RIDE_EVAL_TEST_GPUS"}
         if args.allow_stage_switch:
             runtime_keys = runtime_keys | {"RIDE_TRAIN_MODE", "RIDE_PARALLEL_EPOCHS"}
         saved = checkpoint["config"]
+        from models.stratamot.detection_adapter import resolve_max_detections
+        from models.stratamot.track_memory import resolve_assignment_protocol, resolve_history_length
+
+        def _eff_val(cfg, k):
+            if k == "RIDE_HISTORY_LENGTH":
+                return resolve_history_length(cfg, default=None)
+            if k == "RIDE_MAX_DETECTIONS":
+                return resolve_max_detections(cfg, default=None)
+            if k in ("RIDE_ASSIGNMENT_PROTOCOL", "ASSIGNMENT_PROTOCOL"):
+                return resolve_assignment_protocol(cfg, default=None)
+            if k == "RIDE_PARALLEL_GROUPS":
+                return cfg.get(k, cfg.get("AUG_NUM_GROUPS"))
+            if k == "RIDE_PARALLEL_OCCLUSION_PROB":
+                return cfg.get(k, cfg.get("AUG_TRAJECTORY_OCCLUSION_PROB"))
+            if k == "RIDE_SAMPLER_SEED":
+                return cfg.get(k, 1025 if cfg.get("RIDE_MOTIP_PROTOCOL") else cfg.get("SEED"))
+            if k == "RIDE_MATCHER_SOURCE":
+                return cfg.get(k, "official_aux" if cfg.get("RIDE_MOTIP_PROTOCOL") else None)
+            if k == "RIDE_DETR_FULL_CLIP_NORM":
+                return cfg.get(k, True if cfg.get("RIDE_MOTIP_PROTOCOL") else None)
+            return cfg.get(k)
+
         for key in (set(saved) | set(config)) - runtime_keys:
-            if saved.get(key) != config.get(key):
+            if _eff_val(saved, key) != _eff_val(config, key):
                 raise ValueError(f"Resume training configuration changed: {key}")
         select_resume_rng(checkpoint, rank, world_size)
 
@@ -542,7 +566,8 @@ def main():
                 raise ValueError(f"Unknown train sequences: {sorted(selected - found)}")
         active_collate_fn = collate_fn
 
-        sampler_seed = int(config.get("RIDE_SAMPLER_SEED", seed))
+        default_sampler_seed = 1025 if bool(config.get("RIDE_MOTIP_PROTOCOL", False)) else seed
+        sampler_seed = int(config.get("RIDE_SAMPLER_SEED", default_sampler_seed))
         base_sampler = NaiveSampler(dataset, config["SAMPLE_STEPS"], config["SAMPLE_LENGTHS"],
                                     config["SAMPLE_INTERVALS"], config.get("LENGTH_PER_ITERATION"), seed=sampler_seed)
         # Accelerate must see the complete sampler to shard and pad exactly once.
@@ -636,8 +661,22 @@ def main():
             for g in build_param_groups(model, config)
         ]
         param_groups = [g for g in param_groups if g["params"]]
-        optimizer = torch.optim.AdamW(param_groups,
-                                      weight_decay=float(config.get("WEIGHT_DECAY", 5e-4)))
+        use_fused_adamw = (
+            device.type == "cuda"
+            and bool(config.get("RIDE_FUSED_ADAMW", True))
+            and all(p.is_cuda and p.is_floating_point() for g in param_groups for p in g["params"])
+        )
+        try:
+            optimizer = torch.optim.AdamW(
+                param_groups,
+                weight_decay=float(config.get("WEIGHT_DECAY", 5e-4)),
+                fused=use_fused_adamw,
+            )
+        except (TypeError, RuntimeError):
+            optimizer = torch.optim.AdamW(
+                param_groups,
+                weight_decay=float(config.get("WEIGHT_DECAY", 5e-4)),
+            )
         scheduler = build_lr_scheduler(optimizer, config)
         warmup_epochs = float(config.get("LR_WARMUP_EPOCHS", 0))
         acc_steps_init = max(1, int(config.get("ACCUMULATE_STEPS", 1)))
@@ -760,97 +799,22 @@ def main():
                 records = []
                 clip_loss = 0.0
 
-                if use_parallel:
-                    if device.type == "cuda":
-                        torch.cuda.reset_peak_memory_stats(device)
-                    amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
-                               if use_amp else contextlib.nullcontext())
-                    sync_ctx = (runner.no_sync() if (is_distributed and not is_acc_boundary)
-                                else contextlib.nullcontext())
-                    with sync_ctx:
-                        with amp_ctx:
-                            loss, par_record = runner(batch, epoch, run_diagnostics=run_diagnostics, mode="parallel")
-                        step_finite = torch.isfinite(loss).to(dtype=torch.int32)
-                        if is_distributed:
-                            dist.all_reduce(step_finite, op=dist.ReduceOp.MIN)
-                        if not bool(step_finite):
-                            raise FloatingPointError(f"Nonfinite parallel clip loss: {par_record}")
-                        scaled_loss = loss / float(acc_steps) if acc_steps > 1 else loss
-                        if accelerator is not None:
-                            accelerator.backward(scaled_loss)
-                        elif use_scaler:
-                            scaler.scale(scaled_loss).backward()
-                        else:
-                            scaled_loss.backward()
-                    clip_loss = float(loss.detach())
-                    records.append(par_record)
-                    del loss, scaled_loss
-                    if device.type == "cuda":
-                        mem_bwd_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
-                else:
-                    unroll = int(config.get("RIDE_TBPTT_STEPS", 4))
-                    if unroll < 1:
-                        raise ValueError("RIDE_TBPTT_STEPS must be positive")
-                    memories = []
-                    length = batch["images"].tensors.shape[1]
-                    context_frames = int(config.get("RIDE_CONTEXT_FRAMES", 0))
-                    zero_ctx_prob = float(config.get("RIDE_ZERO_CONTEXT_PROB", 0.0))
-                    skip_context = (
-                        context_frames > 0 and zero_ctx_prob > 0.0
-                        and random.Random(seed + 1000003 * epoch + steps).random() < zero_ctx_prob
-                    )
-                    if freeze_detr:
-                        from tools.stratamot.engine import precompute_frozen_detr
-                        amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
-                                   if use_amp else contextlib.nullcontext())
-                        with amp_ctx:
-                            pre_raw, pre_matches = {}, {}
-                            if context_frames > 0 and not skip_context:
-                                cr, cm = precompute_frozen_detr(
-                                    model, batch, detector_criterion, config,
-                                    start=0, stop=min(context_frames, length),
-                                    need_backbone_feats=need_context_reid_m,
-                                )
-                                pre_raw.update(cr)
-                                pre_matches.update(cm)
-                            sr, sm = precompute_frozen_detr(
-                                model, batch, detector_criterion, config,
-                                start=context_frames, stop=length,
-                                need_backbone_feats=use_roi_reid_m,
-                            )
-                            pre_raw.update(sr)
-                            pre_matches.update(sm)
-                            batch["_cached_detr"] = (pre_raw, pre_matches)
-                    if context_frames > 0 and not skip_context:
+                try:
+                    if use_parallel:
                         if device.type == "cuda":
                             torch.cuda.reset_peak_memory_stats(device)
                         amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
                                    if use_amp else contextlib.nullcontext())
-                        with torch.no_grad(), amp_ctx:
-                            _, ctx_record = wrapper(batch, epoch, memories, 0, min(context_frames, length))
-                        if device.type == "cuda":
-                            mem_ctx_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
-                        records.append(ctx_record)
-                    if device.type == "cuda":
-                        torch.cuda.reset_peak_memory_stats(device)
-                    sup_windows = list(range(context_frames, length, unroll))
-                    step_finite = torch.ones((), dtype=torch.int32, device=device)
-                    for w_idx, start in enumerate(sup_windows):
-                        is_last_window = (w_idx == len(sup_windows) - 1)
-                        amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
-                                   if use_amp else contextlib.nullcontext())
-                        sync_ctx = (runner.no_sync() if (is_distributed and (not is_last_window or not is_acc_boundary))
+                        sync_ctx = (runner.no_sync() if (is_distributed and not is_acc_boundary)
                                     else contextlib.nullcontext())
                         with sync_ctx:
                             with amp_ctx:
-                                loss, window_record = runner(batch, epoch, memories, start, min(start + unroll, length),
-                                                             run_diagnostics=run_diagnostics)
-                            step_finite &= torch.isfinite(loss).to(dtype=torch.int32)
-                            if is_last_window:
-                                if is_distributed:
-                                    dist.all_reduce(step_finite, op=dist.ReduceOp.MIN)
-                                if not bool(step_finite):
-                                    raise FloatingPointError(f"Nonfinite window loss: {window_record}")
+                                loss, par_record = runner(batch, epoch, run_diagnostics=run_diagnostics, mode="parallel")
+                            step_finite = torch.isfinite(loss).to(dtype=torch.int32)
+                            if is_distributed:
+                                dist.all_reduce(step_finite, op=dist.ReduceOp.MIN)
+                            if not bool(step_finite):
+                                raise FloatingPointError(f"Nonfinite parallel clip loss: {par_record}")
                             scaled_loss = loss / float(acc_steps) if acc_steps > 1 else loss
                             if accelerator is not None:
                                 accelerator.backward(scaled_loss)
@@ -858,12 +822,99 @@ def main():
                                 scaler.scale(scaled_loss).backward()
                             else:
                                 scaled_loss.backward()
-                        clip_loss += float(loss.detach())
-                        records.append(window_record)
+                        clip_loss = float(loss.detach())
+                        records.append(par_record)
                         del loss, scaled_loss
-                    batch.pop("_cached_detr", None)
-                    if device.type == "cuda":
-                        mem_bwd_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                        if device.type == "cuda":
+                            mem_bwd_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                    else:
+                        unroll = int(config.get("RIDE_TBPTT_STEPS", 4))
+                        if unroll < 1:
+                            raise ValueError("RIDE_TBPTT_STEPS must be positive")
+                        memories = []
+                        length = batch["images"].tensors.shape[1]
+                        context_frames = int(config.get("RIDE_CONTEXT_FRAMES", 0))
+                        zero_ctx_prob = float(config.get("RIDE_ZERO_CONTEXT_PROB", 0.0))
+                        skip_context = (
+                            context_frames > 0 and zero_ctx_prob > 0.0
+                            and random.Random(seed + 1000003 * epoch + steps).random() < zero_ctx_prob
+                        )
+                        if freeze_detr:
+                            from tools.stratamot.engine import precompute_frozen_detr
+                            amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
+                                       if use_amp else contextlib.nullcontext())
+                            with amp_ctx:
+                                pre_raw, pre_matches = {}, {}
+                                if context_frames > 0 and not skip_context:
+                                    cr, cm = precompute_frozen_detr(
+                                        model, batch, detector_criterion, config,
+                                        start=0, stop=min(context_frames, length),
+                                        need_backbone_feats=need_context_reid_m,
+                                    )
+                                    pre_raw.update(cr)
+                                    pre_matches.update(cm)
+                                sr, sm = precompute_frozen_detr(
+                                    model, batch, detector_criterion, config,
+                                    start=context_frames, stop=length,
+                                    need_backbone_feats=use_roi_reid_m,
+                                )
+                                pre_raw.update(sr)
+                                pre_matches.update(sm)
+                                batch["_cached_detr"] = (pre_raw, pre_matches)
+                        if context_frames > 0 and not skip_context:
+                            if device.type == "cuda":
+                                torch.cuda.reset_peak_memory_stats(device)
+                            amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
+                                       if use_amp else contextlib.nullcontext())
+                            with torch.no_grad(), amp_ctx:
+                                _, ctx_record = wrapper(batch, epoch, memories, 0, min(context_frames, length))
+                            if device.type == "cuda":
+                                mem_ctx_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                            records.append(ctx_record)
+                        if device.type == "cuda":
+                            torch.cuda.reset_peak_memory_stats(device)
+                        sup_windows = list(range(context_frames, length, unroll))
+                        step_finite = torch.ones((), dtype=torch.int32, device=device)
+                        for w_idx, start in enumerate(sup_windows):
+                            is_last_window = (w_idx == len(sup_windows) - 1)
+                            amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
+                                       if use_amp else contextlib.nullcontext())
+                            sync_ctx = (runner.no_sync() if (is_distributed and (not is_last_window or not is_acc_boundary))
+                                        else contextlib.nullcontext())
+                            with sync_ctx:
+                                with amp_ctx:
+                                    loss, window_record = runner(batch, epoch, memories, start, min(start + unroll, length),
+                                                                 run_diagnostics=run_diagnostics)
+                                step_finite &= torch.isfinite(loss).to(dtype=torch.int32)
+                                if is_last_window:
+                                    if is_distributed:
+                                        dist.all_reduce(step_finite, op=dist.ReduceOp.MIN)
+                                    if not bool(step_finite):
+                                        raise FloatingPointError(f"Nonfinite window loss: {window_record}")
+                                scaled_loss = loss / float(acc_steps) if acc_steps > 1 else loss
+                                if accelerator is not None:
+                                    accelerator.backward(scaled_loss)
+                                elif use_scaler:
+                                    scaler.scale(scaled_loss).backward()
+                                else:
+                                    scaled_loss.backward()
+                            clip_loss += float(loss.detach())
+                            records.append(window_record)
+                            del loss, scaled_loss
+                        batch.pop("_cached_detr", None)
+                        if device.type == "cuda":
+                            mem_bwd_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                except torch.OutOfMemoryError:
+                    alloc_mb = torch.cuda.memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0
+                    peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0
+                    res_mb = torch.cuda.memory_reserved(device) / (1024 ** 2) if device.type == "cuda" else 0.0
+                    gt_cnt = sum(len(t["id"]) for ann in batch["annotations"] for t in ann)
+                    print(
+                        f"[OOM] rank={rank} epoch={epoch} step={steps + 1} mode={'parallel' if use_parallel else 'sequential'} "
+                        f"hw=({input_h},{input_w}) gt={gt_cnt} alloc_mb={alloc_mb:.1f} peak_mb={peak_mb:.1f} reserved_mb={res_mb:.1f}",
+                        file=sys.stderr, flush=True,
+                    )
+                    raise
 
                 if is_acc_boundary:
                     norms = safe_optimizer_step(model, optimizer, config, scaler if use_scaler else None, accelerator)

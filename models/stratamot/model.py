@@ -224,6 +224,7 @@ class OursTracker(nn.Module):
                 fpn_dim=int(cfg.get("RIDE_ROI_REID_FPN_DIM", 128)),
                 res_blocks=int(cfg.get("RIDE_ROI_REID_RES_BLOCKS", 0)),
                 proj_dim=int(cfg.get("RIDE_ROI_REID_PROJ_DIM", 0)),
+                use_checkpoint=bool(cfg.get("RIDE_ROI_REID_CKPT", False)),
             )
         if self.use_pair_reid:
             self.pair_reid = nn.Linear(5, dim)
@@ -498,17 +499,27 @@ class OursTracker(nn.Module):
             detach_backbone=self.roi_reid_detach_backbone,
         )
 
-    def _apply_pair_history_cross_attn(self, d, h, di, ti, memory):
-        """Sparse detection-conditioned cross-attention from candidate edges (j, i) into track i's L2 history."""
-        if not self.use_pair_history_cross_attn or len(di) == 0 or not len(memory["queries"]):
-            return h
-        features = memory["features"]
-        if features.shape[1] == 0:
-            return h
-        masks = memory["masks"]
-        times = memory["times"]
+    def extract_roi_reid_batch(self, raw_outputs, boxes_list, valid_hw_list, padded_hw, batch_indices=None):
+        if not self.use_roi_reid:
+            return [None] * len(boxes_list)
+        return self.appearance.forward_batch(
+            raw_outputs, boxes_list, valid_hw_list, padded_hw, batch_indices=batch_indices,
+            detach_backbone=self.roi_reid_detach_backbone,
+        )
+
+    def _should_checkpoint_decoder(self, num_edges: int, default_thresh: int) -> bool:
+        if not (self.training and torch.is_grad_enabled()):
+            return False
+        thresh = int(self.config.get("RIDE_DECODER_CKPT_EDGE_THRESH", default_thresh))
+        if thresh <= 0:
+            return False
+        return num_edges >= 1 if thresh == 1 else num_edges > thresh
+
+    def _pair_history_cross_attn_tensors(
+        self, d, h, di, ti, features, masks, times, ct, q_seq,
+        anc_feat, anc_time, anc_valid, anc_qual, all_valid: bool,
+    ):
         m, _, dim = features.shape
-        all_valid = bool(memory.get("all_valid", False))
         if all_valid:
             valid_row = None
             safe_masks = masks
@@ -518,7 +529,6 @@ class OursTracker(nn.Module):
             safe_masks[~valid_row, 0] = False
 
         history = features.masked_fill(masks[..., None], 0)
-        ct = torch.as_tensor(memory["current_time"], device=times.device, dtype=torch.float32)
         ct_2d = ct[:, None] if ct.ndim == 1 else ct
         delta = (ct_2d - times).clamp_min(0.0)
         if self.temporal_encoder is not None:
@@ -528,22 +538,21 @@ class OursTracker(nn.Module):
         v_raw = history
         k_raw = k_raw.masked_fill(masks[..., None], 0)
 
-        q_seq = memory.get("qualities")
-        if self.use_memory_clean_anchor and memory.get("anchor_features") is not None:
-            anc_feat = memory["anchor_features"].to(dtype=history.dtype)
-            anc_time = memory["anchor_times"].to(device=times.device, dtype=torch.float32)
-            anc_valid = memory["anchor_valid"].to(device=times.device, dtype=torch.bool)
-            anc_delta = (ct - anc_time).clamp_min(0.0)
-            anc_k = (anc_feat + self.temporal_encoder.time(torch.log1p(anc_delta)[:, None].to(history.dtype))
-                     if self.temporal_encoder is not None else anc_feat)
-            anc_mask = (~anc_valid) if all_valid else ~(anc_valid & valid_row)
+        if self.use_memory_clean_anchor and anc_feat is not None:
+            anc_feat_t = anc_feat.to(dtype=history.dtype)
+            anc_time_t = anc_time.to(device=times.device, dtype=torch.float32)
+            anc_valid_t = anc_valid.to(device=times.device, dtype=torch.bool)
+            anc_delta = (ct - anc_time_t).clamp_min(0.0)
+            anc_k = (anc_feat_t + self.temporal_encoder.time(torch.log1p(anc_delta)[:, None].to(history.dtype))
+                     if self.temporal_encoder is not None else anc_feat_t)
+            anc_mask = (~anc_valid_t) if all_valid else ~(anc_valid_t & valid_row)
             anc_k = anc_k.masked_fill(anc_mask[:, None], 0)
-            anc_v = anc_feat.masked_fill(anc_mask[:, None], 0)
+            anc_v = anc_feat_t.masked_fill(anc_mask[:, None], 0)
             k_raw = torch.cat((k_raw, anc_k[:, None, :]), dim=1)
             v_raw = torch.cat((v_raw, anc_v[:, None, :]), dim=1)
             safe_masks = torch.cat((safe_masks, anc_mask[:, None]), dim=1)
-            if q_seq is not None and memory.get("anchor_qualities") is not None:
-                aq = memory["anchor_qualities"].to(device=q_seq.device, dtype=q_seq.dtype)
+            if q_seq is not None and anc_qual is not None:
+                aq = anc_qual.to(device=q_seq.device, dtype=q_seq.dtype)
                 if aq.shape[-1] < q_seq.shape[-1]:
                     aq = F.pad(aq, (0, q_seq.shape[-1] - aq.shape[-1]))
                 q_seq = torch.cat((q_seq, aq[:, None, :q_seq.shape[-1]]), dim=1)
@@ -562,26 +571,101 @@ class OursTracker(nn.Module):
 
         scale = hd ** -0.5
         num_edges = len(di)
-        chunk_size = 4096
-        out_chunks = []
-        for c0 in range(0, num_edges, chunk_size):
-            c1 = min(c0 + chunk_size, num_edges)
-            di_c, ti_c = di[c0:c1], ti[c0:c1]
-            q_c = self.pair_hist_q(torch.cat((d[di_c], h[c0:c1]), dim=-1)).reshape(c1 - c0, nh, hd)
-            k_c = k_proj[ti_c]
-            v_c = v_proj[ti_c]
-            logits = torch.einsum("ehd,ekhd->ehk", q_c.float(), k_c.float()) * scale
+        # Pre-project the detection-node half of pair_hist_q once per node instead of once per edge.
+        w_q = self.pair_hist_q.weight
+        q_d = F.linear(d, w_q[:, :dim])
+        q_all = (q_d[di] + F.linear(h, w_q[:, dim:], self.pair_hist_q.bias)).reshape(num_edges, nh, hd)
+
+        # Track-grouped batched cross-attention with degree bucketing: avoids materializing [E, K, H, D].
+        counts = torch.bincount(ti, minlength=m)
+        max_c = int(counts.max().item())
+        perm = torch.argsort(ti, stable=True)
+        ti_sorted = ti[perm]
+        offsets = counts.cumsum(0) - counts
+        slots = torch.empty_like(perm)
+        slots[perm] = torch.arange(num_edges, device=ti.device, dtype=torch.long) - offsets[ti_sorted]
+
+        if max_c <= 8 or m <= 16:
+            flat = ti * max_c + slots
+            q_buf = q_all.new_zeros((m * max_c, nh, hd))
+            q_buf[flat] = q_all
+            q_g = q_buf.view(m, max_c, nh, hd).transpose(1, 2)
+            logits = (q_g.float() @ k_proj.permute(0, 2, 3, 1).float()) * scale
             if q_bias is not None:
-                logits = logits + q_bias[ti_c]
-            m_c = safe_masks[ti_c]
-            logits = logits.masked_fill(m_c[:, None, :], -torch.inf)
-            attn = logits.softmax(dim=-1)
+                logits = logits + q_bias[:, :, None, :]
+            attn = logits.masked_fill(safe_masks[:, None, None, :], -torch.inf).softmax(dim=-1)
             if valid_row is not None:
-                attn = attn * valid_row[ti_c].float()[:, None, None]
-            ctx = torch.einsum("ehk,ekhd->ehd", attn, v_c.float()).reshape(c1 - c0, dim).to(h.dtype)
-            out_chunks.append(ctx)
-        ctx_all = out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=0)
+                attn = attn * valid_row.float()[:, None, None, None]
+            ctx_all = (attn @ v_proj.transpose(1, 2).float()).transpose(1, 2).reshape(m * max_c, dim)[flat].to(h.dtype)
+        else:
+            bounds = []
+            lo, hi = 0, 4
+            while lo < max_c:
+                bounds.append((lo, min(hi, max_c)))
+                lo = hi
+                hi *= 2
+            out_parts, idx_parts = [], []
+            trk_to_local = torch.empty((m,), dtype=torch.long, device=ti.device)
+            for lo_b, hi_b in bounds:
+                trk_b = ((counts > lo_b) & (counts <= hi_b)).nonzero(as_tuple=True)[0]
+                if len(trk_b) == 0:
+                    continue
+                mb = int(len(trk_b))
+                cap_b = int(counts[trk_b].max().item())
+                trk_to_local.fill_(-1)
+                trk_to_local[trk_b] = torch.arange(mb, device=ti.device, dtype=torch.long)
+                edge_local_t = trk_to_local[ti]
+                edge_idx = (edge_local_t >= 0).nonzero(as_tuple=True)[0]
+                flat_b = edge_local_t[edge_idx] * cap_b + slots[edge_idx]
+                q_buf = q_all.new_zeros((mb * cap_b, nh, hd))
+                q_buf[flat_b] = q_all[edge_idx]
+                q_b = q_buf.view(mb, cap_b, nh, hd).transpose(1, 2)
+                k_b = k_proj[trk_b].permute(0, 2, 3, 1)
+                v_b = v_proj[trk_b].transpose(1, 2)
+                logits_b = (q_b.float() @ k_b.float()) * scale
+                if q_bias is not None:
+                    logits_b = logits_b + q_bias[trk_b][:, :, None, :]
+                attn_b = logits_b.masked_fill(safe_masks[trk_b][:, None, None, :], -torch.inf).softmax(dim=-1)
+                if valid_row is not None:
+                    attn_b = attn_b * valid_row[trk_b].float()[:, None, None, None]
+                ctx_b = (attn_b @ v_b.float()).transpose(1, 2).reshape(mb * cap_b, dim)[flat_b].to(h.dtype)
+                out_parts.append(ctx_b)
+                idx_parts.append(edge_idx)
+            if len(out_parts) == 1:
+                ctx_all = out_parts[0]
+            else:
+                all_idx = torch.cat(idx_parts, dim=0)
+                inv = torch.argsort(all_idx)
+                ctx_all = torch.cat(out_parts, dim=0)[inv]
         return h + self.drop(self.pair_hist_out(self.pair_hist_norm(ctx_all)))
+
+    def _apply_pair_history_cross_attn(self, d, h, di, ti, memory):
+        """Sparse detection-conditioned cross-attention from candidate edges (j, i) into track i's L2 history."""
+        if not self.use_pair_history_cross_attn or len(di) == 0 or not len(memory["queries"]):
+            return h
+        features = memory["features"]
+        if features.shape[1] == 0:
+            return h
+        masks = memory["masks"]
+        times = memory["times"]
+        ct = torch.as_tensor(memory["current_time"], device=times.device, dtype=torch.float32)
+        q_seq = memory.get("qualities")
+        anc_feat = memory.get("anchor_features") if self.use_memory_clean_anchor else None
+        anc_time = memory.get("anchor_times") if anc_feat is not None else None
+        anc_valid = memory.get("anchor_valid") if anc_feat is not None else None
+        anc_qual = memory.get("anchor_qualities") if anc_feat is not None else None
+        all_valid = bool(memory.get("all_valid", False))
+        if self.training and torch.is_grad_enabled() and bool(self.config.get("RIDE_PAIR_HIST_CKPT", False)):
+            return _grad_checkpoint(
+                lambda d_, h_, di_, ti_, f_, m_, tm_, ct_, qs_, af_, at_, av_, aq_: self._pair_history_cross_attn_tensors(
+                    d_, h_, di_, ti_, f_, m_, tm_, ct_, qs_, af_, at_, av_, aq_, all_valid,
+                ),
+                d, h, di, ti, features, masks, times, ct, q_seq, anc_feat, anc_time, anc_valid, anc_qual,
+                use_reentrant=False,
+            )
+        return self._pair_history_cross_attn_tensors(
+            d, h, di, ti, features, masks, times, ct, q_seq, anc_feat, anc_time, anc_valid, anc_qual, all_valid,
+        )
 
     def forward(self, det_features, det_boxes, det_scores, memory, forced_pairs=None, det_reid=None,
                 *, det_stream_ids=None, track_stream_ids=None):
@@ -626,7 +710,8 @@ class OursTracker(nn.Module):
         if self.use_motion_variance:
             raw_parts.append(logvar[ti].exp().mean(-1, keepdim=True))
         raw = torch.cat(raw_parts, -1)
-        pair_in = self.pair_d(d[di]) + self.pair_t(t[ti]) + self.pair_geometry(raw)
+        pair_in = (self.pair_d(d)[di] + self.pair_t(t)[ti] + self.pair_geometry(raw)
+                   if len(pairs) else d.new_empty((0, self.hidden_dim)))
 
         max_other_iou = trk_proto = trk_reid_valid = reid_pair = None
         if (self.use_pair_reid or self.use_reid_gate_bias) and det_reid is not None:
@@ -679,7 +764,7 @@ class OursTracker(nn.Module):
 
         h = self.drop(self.pair_norm(pair_in))
         h = self._apply_pair_history_cross_attn(d, h, di, ti, memory)
-        use_ckpt = self.training and torch.is_grad_enabled() and len(pairs) > 1536
+        use_ckpt = self._should_checkpoint_decoder(len(pairs), 1536)
         ages = memory["ages"].to(t.dtype)
         visible = memory.get("visibility", (ages <= 1)).to(t.dtype)
         birth_tokens = miss_tokens = None
@@ -848,7 +933,13 @@ class OursTracker(nn.Module):
             t_box_pad = torch.where(valid_t_pad[..., None], t_box_pad, t_box_pad.new_tensor([0.5, 0.5, 0.1, 0.1]))
 
             geometry_pad = pair_geometry(d_box_pad[:, :, None, :], t_box_pad[:, None, :, :])
-            coarse_pad = torch.bmm(d_c_pad, t_c_pad.transpose(1, 2)) + self.coarse_geometry(geometry_pad)[..., 0]
+            if self.training and torch.is_grad_enabled() and bool(self.config.get("RIDE_COARSE_GEOM_CKPT", False)):
+                coarse_geom = _grad_checkpoint(
+                    lambda g_: self.coarse_geometry(g_)[..., 0], geometry_pad, use_reentrant=False
+                )
+            else:
+                coarse_geom = self.coarse_geometry(geometry_pad)[..., 0]
+            coarse_pad = torch.bmm(d_c_pad, t_c_pad.transpose(1, 2)) + coarse_geom
             coarse_pad = coarse_pad.masked_fill(~valid_pair_pad, -torch.inf)
 
             c_det = coarse_pad.detach()
@@ -900,14 +991,13 @@ class OursTracker(nn.Module):
             if self.use_motion_variance:
                 raw_parts.append(logvar[ti].exp().mean(-1, keepdim=True))
             raw = torch.cat(raw_parts, -1)
-            pair_in = self.pair_d(d[di]) + self.pair_t(t[ti]) + self.pair_geometry(raw)
+            pair_in = self.pair_d(d)[di] + self.pair_t(t)[ti] + self.pair_geometry(raw)
         else:
             pair_in = d.new_empty((0, self.hidden_dim))
 
         h = self.drop(self.pair_norm(pair_in))
         h = self._apply_pair_history_cross_attn(d, h, di, ti, memory)
-        ckpt_thresh = int(self.config.get("RIDE_DECODER_CKPT_EDGE_THRESH", 32768))
-        use_ckpt = self.training and torch.is_grad_enabled() and ckpt_thresh > 0 and len(pairs) > ckpt_thresh
+        use_ckpt = self._should_checkpoint_decoder(len(pairs), 32768)
         ages = memory["ages"].to(t.dtype)
         visible = memory.get("visibility", (ages <= 1)).to(t.dtype)
         birth_tokens = miss_tokens = natural_edge_mask = None

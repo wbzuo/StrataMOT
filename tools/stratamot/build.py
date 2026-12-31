@@ -41,6 +41,9 @@ def validate_model_config(saved, current):
         RIDE_MEMORY_TALKING_HEADS=True, RIDE_MEMORY_GRU_GATE=False,
         RIDE_MEMORY_GRU_GATE_MIN=0.3, RIDE_URAD_COMP_HEAD=False, RIDE_URAD_VIRTUAL_TOKENS=False,
     )
+    from models.stratamot.detection_adapter import resolve_max_detections
+    from models.stratamot.track_memory import resolve_history_length
+
     for key in keys:
         if key == "RIDE_DECODER_HISTORY":
             s_val = saved.get(key, saved.get("RIDE_USE_HISTORY", True))
@@ -48,6 +51,12 @@ def validate_model_config(saved, current):
         elif key == "RIDE_USE_PAIR_REID":
             s_val = saved.get(key, saved.get("RIDE_USE_ROI_REID", False))
             c_val = current.get(key, current.get("RIDE_USE_ROI_REID", False))
+        elif key == "RIDE_HISTORY_LENGTH":
+            s_val = resolve_history_length(saved, default=None)
+            c_val = resolve_history_length(current, default=None)
+        elif key == "RIDE_MAX_DETECTIONS":
+            s_val = resolve_max_detections(saved, default=None)
+            c_val = resolve_max_detections(current, default=None)
         else:
             s_val = saved.get(key, defaults.get(key))
             c_val = current.get(key, defaults.get(key))

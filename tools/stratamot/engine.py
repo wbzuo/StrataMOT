@@ -225,6 +225,32 @@ def _detr_call(detector, nested, return_backbone_feats=False, grad_chunk=0):
     return _concat_detr_outputs(parts)
 
 
+def resolve_detr_context_chunk(config, num_frames=None, batch_size=1):
+    """Derive no-grad DETR time-chunk matching official MOTIP (4 * DETR_NUM_CHECKPOINT_FRAMES images)."""
+    explicit = config.get("RIDE_CONTEXT_DETR_CHUNK")
+    if explicit is not None:
+        return max(1, int(explicit))
+    ckpt_frames = int(config.get("DETR_NUM_CHECKPOINT_FRAMES", 5))
+    if ckpt_frames > 0:
+        return max(1, (ckpt_frames * 4) // max(1, int(batch_size)))
+    return max(1, int(num_frames)) if num_frames is not None else 20
+
+
+def resolve_detr_grad_chunk(config, total_grad_frames):
+    """Derive grad DETR checkpoint chunk matching official MOTIP.
+
+    Returns 0 (straight-through, no checkpoint) when total_grad_frames <= DETR_NUM_CHECKPOINT_FRAMES,
+    else DETR_NUM_CHECKPOINT_FRAMES. Explicit RIDE_DETR_GRAD_CHUNK overrides when provided.
+    """
+    explicit = config.get("RIDE_DETR_GRAD_CHUNK")
+    if explicit is not None:
+        return max(0, int(explicit))
+    ckpt_frames = int(config.get("DETR_NUM_CHECKPOINT_FRAMES", 5))
+    if ckpt_frames > 0 and int(total_grad_frames) > ckpt_frames:
+        return ckpt_frames
+    return 0
+
+
 def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, stop=None,
                            need_backbone_feats=None, reid_gallery_out=None):
     """Run frozen DETR + matcher once across [start, stop) in chunks."""
@@ -237,7 +263,9 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
     cached_raw, cached_matches = {}, {}
     if start >= stop:
         return cached_raw, cached_matches
-    det_chunk = max(1, int(config.get("RIDE_CONTEXT_DETR_CHUNK", 16)))
+    det_chunk = resolve_detr_context_chunk(config, stop - start, batch_size=batch_size)
+    default_matcher = "official_aux" if bool(config.get("RIDE_MOTIP_PROTOCOL", False)) else "legacy"
+    matcher_source = str(config.get("RIDE_MATCHER_SOURCE", default_matcher)).strip().lower()
     keep_backbone_feats = (bool(getattr(model, "use_roi_reid", False))
                            if need_backbone_feats is None else bool(need_backbone_feats))
     extract_reid_gallery = (reid_gallery_out is not None and bool(getattr(model, "use_roi_reid", False)))
@@ -260,7 +288,6 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
                  "labels": annotations[b][t_idx]["category"].to(flat_imgs.device)}
                 for b in range(batch_size) for t_idx in range(c_start, c_end)
             ]
-            matcher_source = str(config.get("RIDE_MATCHER_SOURCE", "legacy")).strip().lower()
             if matcher_source == "official_aux" and chunk_raw.get("aux_outputs"):
                 chunk_matches = _run_matcher_fp32(detector_criterion.matcher, chunk_raw["aux_outputs"][-1], flat_targets)
             elif matcher_source == "final":
@@ -297,6 +324,7 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
                             frame_raw.pop(bk, None)
                 cached_raw[t_idx] = frame_raw
                 cached_matches[t_idx] = [chunk_matches[b * chunk_len + offset] for b in range(batch_size)]
+            del chunk_raw, flat_imgs, flat_masks, chunk_matches
     return cached_raw, cached_matches
 
 
@@ -403,7 +431,12 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     from models.stratamot.appearance import gate_foreground_bce_loss, pairwise_box_iou
     from models.stratamot.assignment import teacher_assignment
     from models.stratamot.detection_adapter import DetectionAdapter
-    from models.stratamot.track_memory import TrackMemory, active_max_age
+    from models.stratamot.track_memory import (
+        TrackMemory,
+        active_max_age,
+        resolve_assignment_protocol,
+        resolve_history_length,
+    )
     from models.stratamot.track_updater import TrackUpdater
     from tools.stratamot.criterion import query_supcon_loss, roi_reid_contrastive_loss
     from tools.stratamot.diagnostics import identity_diagnostics
@@ -427,7 +460,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
             raise ValueError("A new stream must start at the first context frame or supervised boundary")
         memories.extend(TrackMemory(
             int(config.get("RIDE_DIM", 256)),
-            int(config.get("RIDE_HISTORY_LENGTH", 29)),
+            resolve_history_length(config),
             active_max_age(config),
             anchor_grace_frames=float(config.get("RIDE_ANCHOR_GRACE_FRAMES", 0.0)),
             anchor_halflife=float(config.get("RIDE_ANCHOR_HALFLIFE", 0.0)),
@@ -448,7 +481,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     batch_history = bool(config.get("RIDE_BATCH_HISTORY", False))
     updater = TrackUpdater(min_birth_score=min_birth_score, velocity_ema=velocity_ema,
                            strict_birth=bool(config.get("RIDE_MOTIP_PROTOCOL", False)),
-                           protocol=config.get("RIDE_ASSIGNMENT_PROTOCOL", "hungarian"),
+                           protocol=resolve_assignment_protocol(config),
                            id_thresh=float(config.get("ID_THRESH", 0.2)),
                            velocity_jump_gate=velocity_jump_gate)
     teacher_updater = TrackUpdater(min_birth_score=0.0, velocity_ema=velocity_ema,
@@ -524,13 +557,50 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 grad_set = set(grad_offsets)
                 nograd_offsets = [off for off in range(sup_len) if off not in grad_set]
 
+            default_matcher = "official_aux" if bool(config.get("RIDE_MOTIP_PROTOCOL", False)) else "legacy"
+            matcher_source = str(config.get("RIDE_MATCHER_SOURCE", default_matcher)).strip().lower()
+            full_clip_norm = bool(config.get(
+                "RIDE_DETR_FULL_CLIP_NORM", bool(config.get("RIDE_MOTIP_PROTOCOL", False))
+            ))
+
+            # Match official MOTIP order: run no_grad frames first, then grad frames.
+            if nograd_offsets:
+                ng_t_all = [sup_start + off for off in nograd_offsets]
+                ng_chunk = resolve_detr_context_chunk(config, len(ng_t_all), batch_size=batch_size)
+                with _no_grad_autocast_safe(images.tensors.device.type):
+                    for c0 in range(0, len(ng_t_all), ng_chunk):
+                        ng_t = ng_t_all[c0:c0 + ng_chunk]
+                        ng_len = len(ng_t)
+                        ng_imgs = normalize_images(images.tensors[:, ng_t].reshape(batch_size * ng_len, *images.tensors.shape[2:]))
+                        ng_masks = images.mask[:, ng_t].reshape(batch_size * ng_len, *images.mask.shape[2:])
+                        ng_imgs = ng_imgs.masked_fill(ng_masks[:, None], 0)
+                        ng_raw = _detr_call(model.detector, NestedTensor(ng_imgs.contiguous(), ng_masks.contiguous()),
+                                            return_backbone_feats=use_roi_reid)
+                        ng_targets = [
+                            {"boxes": annotations[b][t_idx]["bbox"].to(ng_imgs.device),
+                             "labels": annotations[b][t_idx]["category"].to(ng_imgs.device)}
+                            for b in range(batch_size) for t_idx in ng_t
+                        ]
+                        if matcher_source == "official_aux" and ng_raw.get("aux_outputs"):
+                            ng_matches = _run_matcher_fp32(detector_criterion.matcher, ng_raw["aux_outputs"][-1], ng_targets)
+                        elif matcher_source == "final":
+                            ng_no_aux = {k: v for k, v in ng_raw.items() if k not in ("aux_outputs", "enc_outputs")}
+                            ng_matches = _run_matcher_fp32(detector_criterion.matcher, ng_no_aux, ng_targets)
+                        else:
+                            ng_matches = _run_matcher_fp32(detector_criterion.matcher, ng_raw, ng_targets)
+                        for idx_in_ng, t_idx in enumerate(ng_t):
+                            sl = slice(idx_in_ng, batch_size * ng_len, ng_len)
+                            cached_sup_raw[t_idx] = _slice_detr_outputs(ng_raw, sl, batch_size * ng_len)
+                            cached_sup_matches[t_idx] = [ng_matches[b * ng_len + idx_in_ng] for b in range(batch_size)]
+                        del ng_raw, ng_imgs, ng_masks, ng_matches
+
             if grad_offsets:
                 g_t = [sup_start + off for off in grad_offsets]
                 g_len = len(g_t)
                 g_imgs = normalize_images(images.tensors[:, g_t].reshape(batch_size * g_len, *images.tensors.shape[2:]))
                 g_masks = images.mask[:, g_t].reshape(batch_size * g_len, *images.mask.shape[2:])
                 g_imgs = g_imgs.masked_fill(g_masks[:, None], 0)
-                detr_grad_chunk = int(config.get("RIDE_DETR_GRAD_CHUNK", 0))
+                detr_grad_chunk = resolve_detr_grad_chunk(config, batch_size * g_len)
                 g_raw = _detr_call(model.detector, NestedTensor(g_imgs.contiguous(), g_masks.contiguous()),
                                    return_backbone_feats=use_roi_reid, grad_chunk=detr_grad_chunk)
                 g_targets = [
@@ -541,7 +611,6 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 losses, g_matches_crit = _run_detector_criterion_fp32(
                     detector_criterion, g_raw, g_targets, batch_len=batch_size * g_len
                 )
-                matcher_source = str(config.get("RIDE_MATCHER_SOURCE", "legacy")).strip().lower()
                 if matcher_source == "final":
                     with torch.no_grad():
                         g_no_aux = {k: v for k, v in g_raw.items() if k not in ("aux_outputs", "enc_outputs")}
@@ -551,7 +620,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 weighted_losses = {k: v * detector_criterion.weight_dict[k] for k, v in losses.items()
                                    if k in detector_criterion.weight_dict}
                 det_loss = sum(weighted_losses.values())
-                if bool(config.get("RIDE_DETR_FULL_CLIP_NORM", False)):
+                if full_clip_norm:
                     from tools.stratamot.parallel_engine import _all_reduce_box_count
                     grad_box_sum = sum(len(t["labels"]) for t in g_targets)
                     full_box_sum = sum(
@@ -572,33 +641,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     sl = slice(idx_in_g, batch_size * g_len, g_len)
                     cached_sup_raw[t_idx] = _slice_detr_outputs(g_raw, sl, batch_size * g_len)
                     cached_sup_matches[t_idx] = [g_matches[b * g_len + idx_in_g] for b in range(batch_size)]
-
-            if nograd_offsets:
-                with _no_grad_autocast_safe(images.tensors.device.type):
-                    ng_t = [sup_start + off for off in nograd_offsets]
-                    ng_len = len(ng_t)
-                    ng_imgs = normalize_images(images.tensors[:, ng_t].reshape(batch_size * ng_len, *images.tensors.shape[2:]))
-                    ng_masks = images.mask[:, ng_t].reshape(batch_size * ng_len, *images.mask.shape[2:])
-                    ng_imgs = ng_imgs.masked_fill(ng_masks[:, None], 0)
-                    ng_raw = _detr_call(model.detector, NestedTensor(ng_imgs.contiguous(), ng_masks.contiguous()),
-                                        return_backbone_feats=use_roi_reid)
-                    ng_targets = [
-                        {"boxes": annotations[b][t_idx]["bbox"].to(ng_imgs.device),
-                         "labels": annotations[b][t_idx]["category"].to(ng_imgs.device)}
-                        for b in range(batch_size) for t_idx in ng_t
-                    ]
-                    matcher_source = str(config.get("RIDE_MATCHER_SOURCE", "legacy")).strip().lower()
-                    if matcher_source == "official_aux" and ng_raw.get("aux_outputs"):
-                        ng_matches = _run_matcher_fp32(detector_criterion.matcher, ng_raw["aux_outputs"][-1], ng_targets)
-                    elif matcher_source == "final":
-                        ng_no_aux = {k: v for k, v in ng_raw.items() if k not in ("aux_outputs", "enc_outputs")}
-                        ng_matches = _run_matcher_fp32(detector_criterion.matcher, ng_no_aux, ng_targets)
-                    else:
-                        ng_matches = _run_matcher_fp32(detector_criterion.matcher, ng_raw, ng_targets)
-                    for idx_in_ng, t_idx in enumerate(ng_t):
-                        sl = slice(idx_in_ng, batch_size * ng_len, ng_len)
-                        cached_sup_raw[t_idx] = _slice_detr_outputs(ng_raw, sl, batch_size * ng_len)
-                        cached_sup_matches[t_idx] = [ng_matches[b * ng_len + idx_in_ng] for b in range(batch_size)]
+                del g_raw, g_imgs, g_masks, g_matches
 
     q_supcon_w = float(config.get("RIDE_QUERY_SUPCON_WEIGHT", 0.0))
     q_supcon_use_ctx = bool(config.get("RIDE_QUERY_SUPCON_USE_CONTEXT", False))
