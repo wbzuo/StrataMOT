@@ -1,6 +1,6 @@
-"""Train causal OursTracker clips (single-device or torchrun DDP, optional AMP).
+"""Train StrataMOT clips (single-device or Accelerate/torchrun DDP, optional AMP).
 
-Checkpoints resume at epoch boundaries and store raw OursTracker weights so
+Checkpoints resume at epoch boundaries and store raw StrataMOT weights so
 single-GPU and multi-GPU checkpoints are interchangeable.
 """
 import argparse
@@ -31,7 +31,6 @@ def seed_loader_worker(worker_id):
 
 
 def seed_loader_epoch(generator, seed, rank, epoch):
-    # A dedicated generator keeps worker creation out of the model/sampling RNG.
     generator.manual_seed(int(seed) + 1000003 * int(epoch) + 10007 * int(rank))
 
 
@@ -91,8 +90,7 @@ def arguments():
     parser.add_argument(
         "--allow-stage-switch",
         action="store_true",
-        help="When using --resume, allow switching RIDE_TRAIN_MODE / RIDE_PARALLEL_EPOCHS "
-             "(for controlled Stage A -> Stage B Hybrid ablations with identical optimizer/scheduler/RNG).",
+        help="When using --resume, allow switching TRAIN_MODE / PARALLEL_EPOCHS.",
     )
     parser.add_argument("--init-from", help="Warm-start model weights (strict=False) with fresh optimizer/epoch 0")
     parser.add_argument("--init-shared-from",
@@ -101,14 +99,14 @@ def arguments():
     parser.add_argument("--train-sequences", nargs="+")
     parser.add_argument("--device")
     parser.add_argument("--amp", choices=("none", "bf16", "fp16"), default=None,
-                        help="Mixed precision mode (overrides RIDE_AMP in config)")
+                        help="Mixed precision mode (overrides AMP_MODE in config)")
     parser.add_argument("--stop-after-epoch", type=int, default=None,
                         help="Exit cleanly after saving this epoch checkpoint")
     return parser.parse_args()
 
 
 def is_norm_selfattn_detr_param(name):
-    """Exact 82-tensor subset updated in SportsMOT sm_ep7_77.479 (Norm + Self-Attn + query/level embeds)."""
+    """Subset of DETR parameters updated under DETR_PEFT_MODE='norm_selfattn'."""
     if name in ("query_embed.weight", "transformer.level_embed"):
         return True
     if name.startswith("input_proj.") and (name.endswith(".1.weight") or name.endswith(".1.bias")):
@@ -159,7 +157,7 @@ def build_lr_scheduler(optimizer, config):
     """Build MultiStepLR (default) or ratio-preserving Cosine LambdaLR."""
     import torch
 
-    sched_type = str(config.get("RIDE_LR_SCHEDULER", "multistep")).strip().lower()
+    sched_type = str(config.get("LR_SCHEDULER", "multistep")).strip().lower()
     if sched_type == "multistep":
         return torch.optim.lr_scheduler.MultiStepLR(
             optimizer, config.get("SCHEDULER_MILESTONES", [6, 9]),
@@ -167,43 +165,40 @@ def build_lr_scheduler(optimizer, config):
         )
     if sched_type == "cosine":
         t_max = max(1, int(config.get("EPOCHS", 10)))
-        min_ratio = float(config.get("RIDE_MIN_LR_RATIO", 0.01))
+        min_ratio = float(config.get("MIN_LR_RATIO", 0.01))
         if not 0.0 <= min_ratio <= 1.0:
-            raise ValueError("RIDE_MIN_LR_RATIO must be in [0, 1]")
+            raise ValueError("MIN_LR_RATIO must be in [0, 1]")
 
         def _cosine_ratio(ep):
             progress = min(max(float(ep), 0.0), float(t_max)) / float(t_max)
             return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
         return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_cosine_ratio)
-    raise ValueError(f"Unsupported RIDE_LR_SCHEDULER: {sched_type!r}")
+    raise ValueError(f"Unsupported LR_SCHEDULER: {sched_type!r}")
 
 
 def build_param_groups(model, config):
-    """Group parameters matching DETR backbone/linear-proj LR scales and RIDE scale."""
+    """Group parameters matching official DETR backbone/linear-proj LR scales and tracker scale."""
     base_lr = float(config.get("LR", 1e-4))
     backbone_names = tuple(config.get("LR_BACKBONE_NAMES", ("backbone.0",)))
     backbone_scale = float(config.get("LR_BACKBONE_SCALE", 0.1))
     linear_proj_names = tuple(config.get("LR_LINEAR_PROJ_NAMES", ("reference_points", "sampling_offsets")))
     linear_proj_scale = float(config.get("LR_LINEAR_PROJ_SCALE", 0.05))
-    ride_scale = float(config.get("RIDE_LR_SCALE", 1.0))
-    qsc_proj_scale = config.get("RIDE_QUERY_SUPCON_PROJ_LR_SCALE")
-    roi_reid_scale = config.get("RIDE_ROI_REID_LR_SCALE")
+    tracker_scale = float(config.get("TRACKER_LR_SCALE", 1.0))
+    roi_reid_scale = config.get("ROI_REID_LR_SCALE")
 
     groups = {}
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
             continue
-        if qsc_proj_scale is not None and name.startswith("qsc_proj."):
-            scale = float(qsc_proj_scale)
-        elif roi_reid_scale is not None and name.startswith("appearance."):
+        if roi_reid_scale is not None and name.startswith("appearance."):
             scale = float(roi_reid_scale)
         elif any(k in name for k in linear_proj_names):
             scale = linear_proj_scale
         elif any(k in name for k in backbone_names) or "backbone" in name:
             scale = backbone_scale
         elif not name.startswith("detector."):
-            scale = ride_scale
+            scale = tracker_scale
         else:
             scale = 1.0
         groups.setdefault(scale, []).append(parameter)
@@ -211,7 +206,7 @@ def build_param_groups(model, config):
 
 
 def clip_gradients(model, config, accelerator=None):
-    """Clip detector and RIDE association gradients separately when SEPARATE_CLIP_NORM is set."""
+    """Clip detector and tracker gradients separately when SEPARATE_CLIP_NORM is set."""
     import torch
 
     def clip(params, limit):
@@ -226,14 +221,14 @@ def clip_gradients(model, config, accelerator=None):
         return {"grad_norm": norm}
 
     det_max_norm = float(config.get("DETR_MAX_CLIP_NORM", max_norm))
-    ride_max_norm = float(config.get("RIDE_MAX_CLIP_NORM", max_norm))
-    split_reid = bool(config.get("RIDE_ROI_REID_DETACH_BACKBONE", False))
+    tracker_max_norm = float(config.get("TRACKER_MAX_CLIP_NORM", max_norm))
+    split_reid = bool(config.get("ROI_REID_DETACH_BACKBONE", False))
     clip_by_group = bool(config.get("DETR_CLIP_BY_GROUP", False))
     backbone_names = tuple(config.get("LR_BACKBONE_NAMES", ("backbone.0",)))
     linear_proj_names = tuple(config.get("LR_LINEAR_PROJ_NAMES", ("reference_points", "sampling_offsets")))
 
     det_params, det_linproj, det_backbone, det_trans = [], [], [], []
-    ride_params, reid_params = [], []
+    tracker_params, reid_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad or p.grad is None:
             continue
@@ -250,9 +245,9 @@ def clip_gradients(model, config, accelerator=None):
         elif split_reid and name.startswith("appearance."):
             reid_params.append(p)
         else:
-            ride_params.append(p)
+            tracker_params.append(p)
 
-    ride_norm = float(clip(ride_params, ride_max_norm)) if ride_params else 0.0
+    tracker_norm = float(clip(tracker_params, tracker_max_norm)) if tracker_params else 0.0
     if clip_by_group:
         linproj_max = float(config.get("DETR_LINPROJ_CLIP_NORM", det_max_norm))
         backbone_max = float(config.get("DETR_BACKBONE_CLIP_NORM", det_max_norm))
@@ -261,19 +256,19 @@ def clip_gradients(model, config, accelerator=None):
         trans_norm = float(clip(det_trans, det_max_norm)) if det_trans else 0.0
         det_norm = max(linproj_norm, backbone_norm, trans_norm)
         out = {
-            "grad_norm": max(det_norm, ride_norm),
+            "grad_norm": max(det_norm, tracker_norm),
             "grad_norm_det": det_norm,
             "grad_norm_det_linproj": linproj_norm,
             "grad_norm_det_backbone": backbone_norm,
             "grad_norm_det_trans": trans_norm,
-            "grad_norm_ride": ride_norm,
+            "grad_norm_tracker": tracker_norm,
         }
     else:
         det_norm = float(clip(det_params, det_max_norm)) if det_params else 0.0
-        out = {"grad_norm": max(det_norm, ride_norm), "grad_norm_det": det_norm, "grad_norm_ride": ride_norm}
+        out = {"grad_norm": max(det_norm, tracker_norm), "grad_norm_det": det_norm, "grad_norm_tracker": tracker_norm}
 
     if split_reid:
-        reid_norm = float(clip(reid_params, ride_max_norm)) if reid_params else 0.0
+        reid_norm = float(clip(reid_params, tracker_max_norm)) if reid_params else 0.0
         out["grad_norm_reid"] = reid_norm
         out["grad_norm"] = max(out["grad_norm"], reid_norm)
     return out
@@ -282,10 +277,10 @@ def clip_gradients(model, config, accelerator=None):
 def _skipped_grad_norms(config):
     norms = {"grad_norm": 0.}
     if config.get("SEPARATE_CLIP_NORM", False):
-        norms.update(grad_norm_det=0., grad_norm_ride=0.)
+        norms.update(grad_norm_det=0., grad_norm_tracker=0.)
         if config.get("DETR_CLIP_BY_GROUP", False):
             norms.update(grad_norm_det_linproj=0., grad_norm_det_backbone=0., grad_norm_det_trans=0.)
-        if config.get("RIDE_ROI_REID_DETACH_BACKBONE", False):
+        if config.get("ROI_REID_DETACH_BACKBONE", False):
             norms["grad_norm_reid"] = 0.
     return norms
 
@@ -321,10 +316,6 @@ def safe_optimizer_step(model, optimizer, config, scaler=None, accelerator=None)
     if dist.is_available() and dist.is_initialized():
         dist.all_reduce(finite, op=dist.ReduceOp.MIN)
     if not bool(finite):
-        # A rank with locally finite gradients must also skip if a peer overflowed.
-        # update(new_scale) clears the optimizer stage using only public scaler
-        # APIs. Reset the serialized growth tracker so isolated finite iterations
-        # before this overflow cannot cause premature scale growth afterwards.
         state = scaler.state_dict()
         scaler.update(new_scale=float(state["scale"] * state["backoff_factor"]))
         state = scaler.state_dict()
@@ -373,7 +364,6 @@ class DistributedClipSampler:
             group_size = self.world_size * self.batch_size
             usable = (len(items) // group_size) * group_size
             items = items[:usable]
-            # Sort by crowd density, pack similar-density clips into each global step, then shuffle steps.
             items.sort(key=self._clip_density)
             groups = [items[i:i + group_size] for i in range(0, usable, group_size)]
             rng = random.Random(self.seed + 1000003 * int(epoch))
@@ -381,8 +371,6 @@ class DistributedClipSampler:
             ordered = []
             for g in groups:
                 sync_seed = rng.randrange(2 ** 31)
-                # Assign interleaved per rank so each rank gets batch_size similar-density clips
-                # and all ranks in the same global step share one target resize scale.
                 for b_i in range(self.batch_size):
                     for r_i in range(self.world_size):
                         item = dict(g[r_i * self.batch_size + b_i])
@@ -400,12 +388,12 @@ class DistributedClipSampler:
 
 
 def make_clip_wrapper(model, detector_criterion, criterion, config):
-    """Wrap OursTracker clip forward into a single nn.Module.forward for clean DDP sync."""
+    """Wrap StrataMOT clip forward into a single nn.Module.forward for clean DDP sync."""
     from torch import nn
     from tools.stratamot.engine import compute_clip
     from tools.stratamot.parallel_engine import compute_clip_parallel
 
-    class _RIDEClipWrapper(nn.Module):
+    class _StrataMOTClipWrapper(nn.Module):
         def __init__(self):
             super().__init__()
             self.model = model
@@ -422,7 +410,7 @@ def make_clip_wrapper(model, detector_criterion, criterion, config):
             return compute_clip(self.model, batch, self.detector_criterion, self.criterion, self.config, epoch,
                                 memories=memories, start=start, stop=stop, run_diagnostics=run_diagnostics)
 
-    return _RIDEClipWrapper()
+    return _StrataMOTClipWrapper()
 
 
 def main():
@@ -436,8 +424,8 @@ def main():
     from data import build_dataset
     from data.naive_sampler import NaiveSampler
     from data.util import collate_fn
-    from tools.stratamot.build import build_model, load_config, load_ours_state_dict, load_shared_state_dict
-    from tools.stratamot.criterion import RIDECriterion
+    from tools.stratamot.build import build_model, load_config, load_stratamot_state_dict, load_shared_state_dict
+    from tools.stratamot.criterion import StrataMOTCriterion
     from tools.stratamot.checkpoint import gather_rng_states, restore_rng_state, select_resume_rng
     from tools.stratamot.engine import sampling_probability
 
@@ -452,17 +440,17 @@ def main():
     if args.max_steps is not None and args.max_steps < 1:
         raise ValueError("--max-steps must be positive")
     config = load_config(args.config_path)
-    amp_mode = (args.amp or config.get("RIDE_AMP") or "none").lower()
+    amp_mode = (args.amp or config.get("AMP_MODE") or "none").lower()
     if amp_mode not in ("none", "bf16", "fp16"):
         raise ValueError(f"Unsupported AMP mode: {amp_mode}")
-    config["RIDE_AMP"] = amp_mode
+    config["AMP_MODE"] = amp_mode
 
     accelerator = None
-    if config.get("RIDE_USE_ACCELERATE", False):
+    if config.get("USE_ACCELERATE", True):
         from accelerate import Accelerator, DistributedDataParallelKwargs
-        if amp_mode == "fp16" or config.get("RIDE_BALANCE_LOAD", False):
-            raise ValueError("Use the native backend for manual FP16 scaling or density-balanced sharding")
-        ddp = DistributedDataParallelKwargs(find_unused_parameters=bool(config.get("RIDE_DDP_FIND_UNUSED", True)))
+        if amp_mode == "fp16" or config.get("BALANCE_LOAD", False):
+            raise ValueError("Use USE_ACCELERATE=False for manual FP16 scaling or density-balanced sharding")
+        ddp = DistributedDataParallelKwargs(find_unused_parameters=bool(config.get("DDP_FIND_UNUSED", True)))
         accelerator = Accelerator(cpu=(args.device or config.get("DEVICE")) == "cpu",
                                   mixed_precision="no" if amp_mode == "none" else amp_mode,
                                   kwargs_handlers=[ddp])
@@ -476,39 +464,36 @@ def main():
         if not checkpoint.get("epoch_complete", False):
             raise ValueError("A smoke snapshot is not an exact epoch-boundary resume checkpoint")
         if args.train_sequences is None:
-            args.train_sequences = checkpoint["config"].get("RIDE_TRAIN_SEQUENCES")
-    config["RIDE_TRAIN_SEQUENCES"] = sorted(args.train_sequences) if args.train_sequences else None
+            args.train_sequences = checkpoint["config"].get("TRAIN_SEQUENCES")
+    config["TRAIN_SEQUENCES"] = sorted(args.train_sequences) if args.train_sequences else None
     if checkpoint:
-        runtime_keys = {"DEVICE", "OUTPUTS_DIR", "PREFETCH_FACTOR", "EPOCHS",
-                        "RIDE_CPU_THREADS", "SUPER_CONFIG_PATH",
-                        "RIDE_DIAGNOSTICS_INTERVAL", "RIDE_CONTEXT_DETR_CHUNK", "RIDE_DETR_GRAD_CHUNK",
-                        "RIDE_PARALLEL_FRAME_CHUNK", "RIDE_DECODER_CKPT_EDGE_THRESH",
-                        "RIDE_PAIR_HIST_CKPT", "RIDE_ROI_REID_CKPT", "RIDE_COARSE_GEOM_CKPT",
-                        "RIDE_FUSED_ADAMW", "RIDE_BALANCE_LOAD", "RIDE_EVAL_AFTER_EPOCH",
-                        "RIDE_EVAL_TEST_CONFIG", "RIDE_EVAL_VAL_GPUS", "RIDE_EVAL_TEST_GPUS"}
+        runtime_keys = {
+            "DEVICE", "OUTPUTS_DIR", "PREFETCH_FACTOR", "EPOCHS",
+            "CPU_THREADS", "SUPER_CONFIG_PATH", "DIAGNOSTICS_INTERVAL",
+            "DETR_CONTEXT_CHUNK", "DETR_GRAD_CHUNK", "PARALLEL_FRAME_CHUNK",
+            "USE_DECODER_CHECKPOINT", "PAIR_HIST_CKPT", "ROI_REID_CKPT", "COARSE_GEOM_CKPT",
+            "FUSED_ADAMW", "BALANCE_LOAD", "EVAL_AFTER_EPOCH",
+            "EVAL_TEST_CONFIG", "EVAL_VAL_GPUS", "EVAL_TEST_GPUS",
+        }
         if args.allow_stage_switch:
-            runtime_keys = runtime_keys | {"RIDE_TRAIN_MODE", "RIDE_PARALLEL_EPOCHS"}
+            runtime_keys = runtime_keys | {"TRAIN_MODE", "PARALLEL_EPOCHS"}
         saved = checkpoint["config"]
         from models.stratamot.detection_adapter import resolve_max_detections
         from models.stratamot.track_memory import resolve_assignment_protocol, resolve_history_length
 
         def _eff_val(cfg, k):
-            if k == "RIDE_HISTORY_LENGTH":
+            if k == "HISTORY_LENGTH":
                 return resolve_history_length(cfg, default=None)
-            if k == "RIDE_MAX_DETECTIONS":
+            if k == "DETR_NUM_QUERIES":
                 return resolve_max_detections(cfg, default=None)
-            if k in ("RIDE_ASSIGNMENT_PROTOCOL", "ASSIGNMENT_PROTOCOL"):
+            if k == "ASSIGNMENT_PROTOCOL":
                 return resolve_assignment_protocol(cfg, default=None)
-            if k == "RIDE_PARALLEL_GROUPS":
-                return cfg.get(k, cfg.get("AUG_NUM_GROUPS"))
-            if k == "RIDE_PARALLEL_OCCLUSION_PROB":
-                return cfg.get(k, cfg.get("AUG_TRAJECTORY_OCCLUSION_PROB"))
-            if k == "RIDE_SAMPLER_SEED":
-                return cfg.get(k, 1025 if cfg.get("RIDE_MOTIP_PROTOCOL") else cfg.get("SEED"))
-            if k == "RIDE_MATCHER_SOURCE":
-                return cfg.get(k, "official_aux" if cfg.get("RIDE_MOTIP_PROTOCOL") else None)
-            if k == "RIDE_DETR_FULL_CLIP_NORM":
-                return cfg.get(k, True if cfg.get("RIDE_MOTIP_PROTOCOL") else None)
+            if k == "SAMPLER_SEED":
+                return cfg.get(k, 1025 if cfg.get("MOTIP_PROTOCOL", True) else cfg.get("SEED"))
+            if k == "MATCHER_SOURCE":
+                return cfg.get(k, "official_aux" if cfg.get("MOTIP_PROTOCOL", True) else None)
+            if k == "DETR_FULL_CLIP_NORM":
+                return cfg.get(k, True if cfg.get("MOTIP_PROTOCOL", True) else None)
             return cfg.get(k)
 
         for key in (set(saved) | set(config)) - runtime_keys:
@@ -542,7 +527,7 @@ def main():
         torch.manual_seed(seed + rank)
         if device.type == "cuda":
             torch.cuda.manual_seed(seed + rank)
-        torch.set_num_threads(int(config.get("RIDE_CPU_THREADS", 4)))
+        torch.set_num_threads(int(config.get("CPU_THREADS", 4)))
 
         output = Path(args.output_dir or config["OUTPUTS_DIR"]).resolve()
         if is_main:
@@ -566,15 +551,14 @@ def main():
                 raise ValueError(f"Unknown train sequences: {sorted(selected - found)}")
         active_collate_fn = collate_fn
 
-        default_sampler_seed = 1025 if bool(config.get("RIDE_MOTIP_PROTOCOL", False)) else seed
-        sampler_seed = int(config.get("RIDE_SAMPLER_SEED", default_sampler_seed))
+        default_sampler_seed = 1025 if bool(config.get("MOTIP_PROTOCOL", True)) else seed
+        sampler_seed = int(config.get("SAMPLER_SEED", default_sampler_seed))
         base_sampler = NaiveSampler(dataset, config["SAMPLE_STEPS"], config["SAMPLE_LENGTHS"],
                                     config["SAMPLE_INTERVALS"], config.get("LENGTH_PER_ITERATION"), seed=sampler_seed)
-        # Accelerate must see the complete sampler to shard and pad exactly once.
         sampler = base_sampler if accelerator is not None else DistributedClipSampler(
             base_sampler, rank=rank, world_size=world_size,
             batch_size=int(config.get("BATCH_SIZE", 1)),
-            balance_load=bool(config.get("RIDE_BALANCE_LOAD", False)),
+            balance_load=bool(config.get("BALANCE_LOAD", False)),
             seed=seed,
         )
         sampler.prepare_for_epoch(0)
@@ -600,7 +584,6 @@ def main():
             loader_kwargs["prefetch_factor"] = int(config["PREFETCH_FACTOR"])
         loader = DataLoader(dataset, **loader_kwargs)
         if accelerator is not None:
-            # Keep ragged annotations on CPU. The clip engine moves tensors on demand.
             loader = accelerator.prepare_data_loader(loader, device_placement=False)
             if is_main:
                 print(f"[accelerate] world_size={world_size} precision={accelerator.mixed_precision} "
@@ -610,16 +593,14 @@ def main():
         model, detector_criterion = build_model(config, load_pretrain=not bool(args.resume or args.init_from))
         if args.init_from and not args.resume:
             init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
-            missing, unexpected = load_ours_state_dict(model, init_ckpt.get("model", init_ckpt), strict=False)
+            missing, unexpected = load_stratamot_state_dict(model, init_ckpt.get("model", init_ckpt), strict=False)
             if is_main:
                 print(f"[init-from] Loaded {args.init_from} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
         if args.init_shared_from and not args.resume:
             init_ckpt = torch.load(args.init_shared_from, map_location="cpu", weights_only=False)
             ckpt_seed = init_ckpt.get("seed")
             if ckpt_seed is not None and int(ckpt_seed) != seed:
-                raise ValueError(
-                    f"--init-shared-from seed ({ckpt_seed}) differs from config SEED ({seed})"
-                )
+                raise ValueError(f"--init-shared-from seed ({ckpt_seed}) differs from config SEED ({seed})")
             shared_stats = load_shared_state_dict(model, init_ckpt.get("model", init_ckpt))
             rng_by_rank = init_ckpt.get("post_build_rng_by_rank")
             rng_aligned = False
@@ -654,7 +635,7 @@ def main():
             total_detr_tensors = sum(1 for _ in model.detector.parameters())
             print(f"[detr-peft] mode={effective_peft} trainable_tensors={trainable_detr_tensors}/{total_detr_tensors}", flush=True)
         model, detector_criterion = model.to(device), detector_criterion.to(device)
-        criterion = RIDECriterion(config)
+        criterion = StrataMOTCriterion(config)
 
         param_groups = [
             {**g, "params": [p for p in g["params"] if p.requires_grad]}
@@ -663,7 +644,7 @@ def main():
         param_groups = [g for g in param_groups if g["params"]]
         use_fused_adamw = (
             device.type == "cuda"
-            and bool(config.get("RIDE_FUSED_ADAMW", True))
+            and bool(config.get("FUSED_ADAMW", True))
             and all(p.is_cuda and p.is_floating_point() for g in param_groups for p in g["params"])
         )
         try:
@@ -682,7 +663,6 @@ def main():
         acc_steps_init = max(1, int(config.get("ACCUMULATE_STEPS", 1)))
         opt_steps_per_epoch = max(1, math.ceil(len(loader) / float(acc_steps_init)))
         warmup_steps = max(0, int(round(warmup_epochs * opt_steps_per_epoch)))
-        base_group_lrs = [group["lr"] for group in optimizer.param_groups]
 
         use_amp = accelerator is None and amp_mode != "none"
         amp_dtype = torch.bfloat16 if amp_mode == "bf16" else torch.float16
@@ -691,7 +671,7 @@ def main():
 
         start_epoch, steps, optimizer_steps = 0, 0, 0
         if args.resume:
-            load_ours_state_dict(model, checkpoint["model"], strict=True)
+            load_stratamot_state_dict(model, checkpoint["model"], strict=True)
             optimizer.load_state_dict(checkpoint["optimizer"])
             scheduler.load_state_dict(checkpoint["scheduler"])
             if use_scaler and checkpoint.get("scaler") is not None:
@@ -699,26 +679,23 @@ def main():
             start_epoch, steps = checkpoint["epoch"] + 1, checkpoint["steps"]
             optimizer_steps = int(checkpoint.get("optimizer_steps", steps))
 
-        if bool(config.get("RIDE_COMPILE", False)) and hasattr(torch, "compile"):
-            compile_mode = str(config.get("RIDE_COMPILE_MODE", "default"))
+        if bool(config.get("TORCH_COMPILE", False)) and hasattr(torch, "compile"):
+            compile_mode = str(config.get("TORCH_COMPILE_MODE", "default"))
             if model.temporal_encoder is not None:
                 model.temporal_encoder = torch.compile(model.temporal_encoder, dynamic=True, mode=compile_mode)
             model.layers = torch.nn.ModuleList(
                 torch.compile(layer, dynamic=True, mode=compile_mode) for layer in model.layers
             )
             if is_main:
-                print(f"[compile] Enabled torch.compile(dynamic=True, mode={compile_mode}) on RIDE temporal+relational layers", flush=True)
+                print(f"[compile] Enabled torch.compile(dynamic=True, mode={compile_mode})", flush=True)
 
         wrapper = make_clip_wrapper(model, detector_criterion, criterion, config)
-        find_unused = bool(config.get("RIDE_DDP_FIND_UNUSED", True))
+        find_unused = bool(config.get("DDP_FIND_UNUSED", True))
         if accelerator is not None:
-            # As in MOTIP, keep the epoch scheduler outside prepare().
             runner, optimizer = accelerator.prepare(wrapper, optimizer)
         else:
             runner = (DDP(wrapper, device_ids=[local_rank] if device.type == "cuda" else None,
                           find_unused_parameters=find_unused) if is_distributed else wrapper)
-        # Building the model, DDP wrapper and optimizer may consume random
-        # numbers. Restore every rank only after all initialization is finished.
         if checkpoint:
             restore_rng_state(select_resume_rng(checkpoint, rank, world_size), loader_generator, device)
 
@@ -750,18 +727,14 @@ def main():
             torch.save(payload, temporary)
             temporary.replace(path)
 
-        train_mode = str(config.get("RIDE_TRAIN_MODE", "sequential")).strip().lower()
+        train_mode = str(config.get("TRAIN_MODE", "hybrid")).strip().lower()
         if train_mode not in ("sequential", "parallel", "hybrid"):
-            raise ValueError(f"Unsupported RIDE_TRAIN_MODE: {train_mode!r}")
+            raise ValueError(f"Unsupported TRAIN_MODE: {train_mode!r}")
         total_epochs = int(config.get("EPOCHS", 10))
-        parallel_epochs = int(config.get("RIDE_PARALLEL_EPOCHS", max(1, total_epochs - 2)))
+        parallel_epochs = int(config.get("PARALLEL_EPOCHS", max(1, total_epochs - 2)))
         acc_steps = max(1, int(config.get("ACCUMULATE_STEPS", 1)))
         use_roi_reid_m = bool(getattr(model, "use_roi_reid", False))
-        need_context_reid_m = use_roi_reid_m and (
-            bool(getattr(model, "use_pair_reid", False))
-            or bool(getattr(model, "use_reid_gate_bias", False))
-            or bool(getattr(model, "use_roi_rerank", False))
-        )
+        need_context_reid_m = use_roi_reid_m and bool(getattr(model, "use_pair_reid", False))
 
         runner.train()
         if freeze_detr:
@@ -774,8 +747,6 @@ def main():
             sampler.prepare_for_epoch(epoch)
             seed_loader_epoch(loader_generator, seed, rank, epoch)
             if checkpoint and epoch == start_epoch:
-                # Validate the saved epoch itself, since sample schedules may
-                # intentionally change at the next epoch.
                 sampler.prepare_for_epoch(int(checkpoint["epoch"]))
                 if checkpoint.get("sampler_size_per_rank", len(sampler)) != len(sampler):
                     raise ValueError("Resume sampler size changed at the saved epoch")
@@ -784,17 +755,18 @@ def main():
                 sampler.prepare_for_epoch(epoch)
             optimizer.zero_grad(set_to_none=True)
             num_batches = len(loader)
+            epoch_sched_lrs = list(scheduler.get_last_lr())
             for batch_idx, batch in enumerate(loader):
                 is_acc_boundary = ((batch_idx + 1) % acc_steps == 0) or (batch_idx + 1 == num_batches)
                 if warmup_steps > 0 and optimizer_steps < warmup_steps:
                     warmup_factor = float(optimizer_steps + 1) / float(warmup_steps)
-                    for group, base_lr in zip(optimizer.param_groups, base_group_lrs):
-                        group["lr"] = base_lr * warmup_factor
+                    for group, sched_lr in zip(optimizer.param_groups, epoch_sched_lrs):
+                        group["lr"] = sched_lr * warmup_factor
                 batch["images"] = batch["images"].to(device)
                 input_h, input_w = int(batch["images"].tensors.shape[-2]), int(batch["images"].tensors.shape[-1])
                 mem_ctx_peak_mb = 0.0
                 mem_bwd_peak_mb = 0.0
-                diag_interval = max(1, int(config.get("RIDE_DIAGNOSTICS_INTERVAL", 1)))
+                diag_interval = max(1, int(config.get("DIAGNOSTICS_INTERVAL", 25)))
                 run_diagnostics = (steps % diag_interval == 0)
                 records = []
                 clip_loss = 0.0
@@ -828,13 +800,13 @@ def main():
                         if device.type == "cuda":
                             mem_bwd_peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
                     else:
-                        unroll = int(config.get("RIDE_TBPTT_STEPS", 4))
+                        unroll = int(config.get("TBPTT_STEPS", 4))
                         if unroll < 1:
-                            raise ValueError("RIDE_TBPTT_STEPS must be positive")
+                            raise ValueError("TBPTT_STEPS must be positive")
                         memories = []
                         length = batch["images"].tensors.shape[1]
-                        context_frames = int(config.get("RIDE_CONTEXT_FRAMES", 0))
-                        zero_ctx_prob = float(config.get("RIDE_ZERO_CONTEXT_PROB", 0.0))
+                        context_frames = int(config.get("CONTEXT_FRAMES", 0))
+                        zero_ctx_prob = float(config.get("ZERO_CONTEXT_PROB", 0.0))
                         skip_context = (
                             context_frames > 0 and zero_ctx_prob > 0.0
                             and random.Random(seed + 1000003 * epoch + steps).random() < zero_ctx_prob
@@ -879,7 +851,9 @@ def main():
                             is_last_window = (w_idx == len(sup_windows) - 1)
                             amp_ctx = (torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
                                        if use_amp else contextlib.nullcontext())
-                            sync_ctx = (runner.no_sync() if (is_distributed and (not is_last_window or not is_acc_boundary))
+                            # Sync every TBPTT window on acc boundaries so DDP(find_unused_parameters=True)
+                            # never drops gradients from an earlier window if a later window has empty subsets.
+                            sync_ctx = (runner.no_sync() if (is_distributed and not is_acc_boundary)
                                         else contextlib.nullcontext())
                             with sync_ctx:
                                 with amp_ctx:
@@ -957,7 +931,7 @@ def main():
             save(output / "latest_checkpoint.pth", epoch, True)
             if is_distributed:
                 dist.barrier()
-            if bool(config.get("RIDE_EVAL_AFTER_EPOCH", False)):
+            if bool(config.get("EVAL_AFTER_EPOCH", False)):
                 import subprocess
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -965,10 +939,10 @@ def main():
                     dist.barrier()
                 if is_main:
                     ckpt_path = str(output / f"epoch_{epoch}_checkpoint.pth")
-                    eval_script = str(Path(__file__).resolve().parent / "eval_dual_memory.py")
-                    test_cfg = config.get("RIDE_EVAL_TEST_CONFIG")
+                    eval_script = str(Path(__file__).resolve().parent / "eval.py")
+                    test_cfg = config.get("EVAL_TEST_CONFIG")
                     default_val_gpus = "0,1,2,3" if test_cfg else ",".join(str(i) for i in range(max(1, world_size)))
-                    val_gpus = str(config.get("RIDE_EVAL_VAL_GPUS", default_val_gpus))
+                    val_gpus = str(config.get("EVAL_VAL_GPUS", default_val_gpus))
                     val_dir = output / f"eval_val_ep{epoch}"
                     eval_env = dict(os.environ, MKL_THREADING_LAYER="GNU")
                     procs = []
@@ -980,9 +954,8 @@ def main():
                             stdout=val_log, stderr=subprocess.STDOUT, env=eval_env,
                         )
                         procs.append(("val", p_val, val_log, output / f"eval_val_ep{epoch}.log"))
-                    test_cfg = config.get("RIDE_EVAL_TEST_CONFIG")
                     if test_cfg:
-                        test_gpus = str(config.get("RIDE_EVAL_TEST_GPUS", "4,5,6,7"))
+                        test_gpus = str(config.get("EVAL_TEST_GPUS", "4,5,6,7"))
                         test_dir = output / f"eval_test_ep{epoch}"
                         if not test_dir.exists():
                             test_log = (output / f"eval_test_ep{epoch}.log").open("w")
@@ -992,10 +965,15 @@ def main():
                                 stdout=test_log, stderr=subprocess.STDOUT, env=eval_env,
                             )
                             procs.append(("test", p_test, test_log, output / f"eval_test_ep{epoch}.log"))
+                    failures = []
                     for tag, proc, log_fh, log_path in procs:
                         rc = proc.wait()
                         log_fh.close()
                         print(f"[post-epoch-eval] ep{epoch} {tag} rc={rc} log={log_path}", flush=True)
+                        if rc != 0:
+                            failures.append(f"{tag} rc={rc} ({log_path})")
+                    if failures:
+                        raise RuntimeError(f"Post-epoch evaluation failed at epoch {epoch}: {', '.join(failures)}")
                 if is_distributed:
                     dist.barrier()
             if args.stop_after_epoch is not None and epoch >= args.stop_after_epoch:

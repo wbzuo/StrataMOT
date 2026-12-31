@@ -1,6 +1,4 @@
-# P1-3 (DanceTrack): Remove Clean Residual Writeback Gate (2+1 Hybrid).
-SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_dt_e1_3ep.yaml
-RIDE_TRAIN_MODE: hybrid
-RIDE_PARALLEL_EPOCHS: 2
-RIDE_CLEAN_RESIDUAL_GATE: false
+# P1-3 (DanceTrack): Single-variable removal of Clean Residual Writeback Gate vs p0_dt_e8_hybrid_2plus1.
+SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_dt_e8_hybrid_2plus1.yaml
+CLEAN_RESIDUAL_GATE: false
 OUTPUTS_DIR: ./outputs/stratamot/p1_dt_no_clean_gate

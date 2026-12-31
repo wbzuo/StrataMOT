@@ -13,7 +13,7 @@ def test_motip_output_preserves_tensor_precision_and_strict_area():
     assert mot_rows(*args, area_threshold=400, motip_protocol=True) == [
         f"1,7,{x},{y},{w},{h},1,-1,-1,-1\n"
     ]
-    legacy = mot_rows(*args, area_threshold=400)
+    legacy = mot_rows(*args, area_threshold=400, motip_protocol=False)
     assert len(legacy) == 2 and legacy[0].endswith(",0.870000,-1,-1,-1\n")
 
 
@@ -24,9 +24,11 @@ def test_motip_output_empty_and_zero_area():
 
 
 def test_inference_settings_report_effective_threshold_and_bank():
-    cfg = dict(RIDE_MOTIP_PROTOCOL=True, RIDE_DORMANT_ENABLED=True, ID_THRESH=0.3)
+    cfg = dict(MOTIP_PROTOCOL=True, DORMANT_ENABLED=True, ID_THRESH=0.3)
+    assert inference_settings(cfg, True) == dict(
+        motip_protocol=True, assignment_protocol="object-max", id_thresh=0.3, dormant_enabled=True
+    )
+    cfg["ASSIGNMENT_PROTOCOL"] = "hungarian"
     assert inference_settings(cfg, False) == dict(
         motip_protocol=True, assignment_protocol="hungarian", id_thresh=None, dormant_enabled=False
     )
-    cfg["RIDE_ASSIGNMENT_PROTOCOL"] = "object-max"
-    assert inference_settings(cfg, True)["id_thresh"] == 0.3

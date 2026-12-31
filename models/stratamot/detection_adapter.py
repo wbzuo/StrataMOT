@@ -37,9 +37,10 @@ def run_detector_with_backbone_feats(detector, samples, return_backbone_feats=Fa
     c3 = captured.get("c3")
     c4 = captured.get("c4")
     if detector.training and c3 is not None and c3.is_cuda and torch.is_autocast_enabled("cuda"):
-        c2 = c2.to(torch.bfloat16) if c2 is not None else None
-        c3 = c3.to(torch.bfloat16)
-        c4 = c4.to(torch.bfloat16) if c4 is not None else None
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        c2 = c2.to(ac_dtype) if c2 is not None else None
+        c3 = c3.to(ac_dtype)
+        c4 = c4.to(ac_dtype) if c4 is not None else None
 
     mask = samples.mask
     valid_h = (~mask[:, :, 0]).sum(dim=1, dtype=torch.int64)
@@ -54,12 +55,9 @@ def run_detector_with_backbone_feats(detector, samples, return_backbone_feats=Fa
     return out
 
 
-def resolve_max_detections(config, default=100):
-    """Resolve per-frame detection cap; inherits official DETR_NUM_QUERIES when RIDE_MAX_DETECTIONS is omitted."""
+def resolve_max_detections(config, default=300):
+    """Resolve per-frame detection cap directly from official DETR_NUM_QUERIES."""
     if config is not None:
-        val = config.get("RIDE_MAX_DETECTIONS")
-        if val is not None:
-            return int(val)
         val = config.get("DETR_NUM_QUERIES")
         if val is not None:
             return int(val)
@@ -67,13 +65,13 @@ def resolve_max_detections(config, default=100):
 
 
 class DetectionAdapter(nn.Module):
-    def __init__(self, max_detections=100, score_threshold=0.3, config=None, detach_boxes_scores=False):
+    def __init__(self, max_detections=300, score_threshold=0.3, config=None, detach_boxes_scores=True):
         super().__init__()
-        self.motip_protocol = bool((config or {}).get("RIDE_MOTIP_PROTOCOL", False))
+        self.motip_protocol = bool((config or {}).get("MOTIP_PROTOCOL", True))
         if config is not None:
             max_detections = resolve_max_detections(config, default=max_detections)
             score_threshold = config.get("DET_THRESH", score_threshold)
-            detach_boxes_scores = config.get("RIDE_DETACH_DET_BOXES_SCORES", detach_boxes_scores)
+            detach_boxes_scores = config.get("DETACH_DET_BOXES_SCORES", detach_boxes_scores)
         if max_detections < 1:
             raise ValueError("max_detections must be positive")
         self.max_detections = int(max_detections)

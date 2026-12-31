@@ -1,4 +1,4 @@
 # P1-2 (BFT): Remove intra-frame Det-Det & Track-Track self-attention.
 SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_bft_e1_stageA_3ep.yaml
-RIDE_DECODER_NODE_SELF_ATTN: false
+DECODER_NODE_SELF_ATTN: false
 OUTPUTS_DIR: ./outputs/stratamot/p1_bft_no_node_self_attn

@@ -1,4 +1,4 @@
-# P1-3 (BFT): Remove Clean Residual Writeback Gate (in 2+1 Hybrid so writeback gate gets gradient).
+# P1-3 (BFT): Single-variable removal of Clean Residual Writeback Gate vs p0_bft_e8_hybrid_2plus1.
 SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_bft_e8_hybrid_2plus1.yaml
-RIDE_CLEAN_RESIDUAL_GATE: false
+CLEAN_RESIDUAL_GATE: false
 OUTPUTS_DIR: ./outputs/stratamot/p1_bft_no_clean_gate

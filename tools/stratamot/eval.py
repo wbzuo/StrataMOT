@@ -8,20 +8,24 @@ import subprocess
 import sys
 import time
 
-# Resolve the repository's train.py before the sibling CLI when run by path.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _SCRIPT_DIR]
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import torch
 
 from data.seq_dataset import SeqDataset
 from models.stratamot.detection_adapter import run_detector_with_backbone_feats
 from models.stratamot.unified_memory import UnifiedIdentityMemory
-from tools.stratamot.build import build_model, load_config, load_ours_state_dict, validate_model_config
+from tools.stratamot.build import build_model, load_config, load_stratamot_state_dict, validate_model_config
 from tools.stratamot.dormant_bank import (
     add_dormant_arguments, build_dormant_bank, dormant_cli_overrides, resolve_dormant_parameters,
 )
 from tools.stratamot.evaluate import (
-    _iter_sequence_frames, inference_settings, mot_rows, read_summary, split_dataset, trackeval_command,
+    _iter_sequence_frames, evaluation_provenance, inference_settings, mot_rows, read_summary,
+    split_dataset, trackeval_command,
 )
 
 
@@ -60,7 +64,7 @@ def run_shard(args):
     validate_model_config(ckpt["config"], cfg)
     model, _ = build_model(cfg, load_pretrain=False)
     model_use_roi_reid = bool(getattr(model, "use_roi_reid", False))
-    load_ours_state_dict(model, ckpt["model"], strict=True)
+    load_stratamot_state_dict(model, ckpt["model"], strict=True)
     device = torch.device(args.device)
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -72,9 +76,9 @@ def run_shard(args):
     seqs = [s for idx, s in enumerate(all_seqs) if idx % args.num_shards == args.shard_id]
 
     area_thresh = float(cfg.get("AREA_THRESH", 0))
-    vel_ema = float(cfg.get("RIDE_VELOCITY_EMA", 1.0)) if args.velocity_ema is None else float(args.velocity_ema)
-    vel_jump_gate = bool(args.velocity_jump_gate or cfg.get("RIDE_VELOCITY_JUMP_GATE", False))
-    reject_bias = float(cfg.get("RIDE_REJECT_BIAS", 0.0)) if args.reject_bias is None else float(args.reject_bias)
+    vel_ema = float(cfg.get("VELOCITY_EMA", 0.6)) if args.velocity_ema is None else float(args.velocity_ema)
+    vel_jump_gate = bool(args.velocity_jump_gate or cfg.get("VELOCITY_JUMP_GATE", False))
+    reject_bias = float(cfg.get("REJECT_BIAS", 0.0)) if args.reject_bias is None else float(args.reject_bias)
 
     out_dir = Path(args.output_dir)
     tracker_dir = out_dir / "tracker"
@@ -83,7 +87,7 @@ def run_shard(args):
     total_births = total_reactivations = 0
     params = resolve_dormant_parameters(cfg, args)
     dormant_enabled = False
-    motip_protocol = bool(cfg.get("RIDE_MOTIP_PROTOCOL", False))
+    motip_protocol = bool(cfg.get("MOTIP_PROTOCOL", True))
 
     max_longer = int(cfg.get("INFERENCE_MAX_LONGER") or 1440)
     max_shorter = min(int(cfg.get("INFERENCE_MAX_SHORTER") or 800), max_longer - 1)
@@ -102,7 +106,7 @@ def run_shard(args):
             cfg,
             dormant_bank=bank,
             velocity_ema=vel_ema,
-            dual_softmax=bool(args.dual_softmax or cfg.get("RIDE_DUAL_SOFTMAX", False)),
+            dual_softmax=bool(args.dual_softmax or cfg.get("DUAL_SOFTMAX", False)),
             velocity_jump_gate=vel_jump_gate,
             reject_bias=reject_bias,
         )
@@ -158,6 +162,8 @@ def run_multi_gpu(args):
     params = resolve_dormant_parameters(cfg, args)
     tracker_dir = out / "tracker"
     tracker_dir.mkdir(parents=True)
+    checkpoint_path = Path(args.checkpoint).resolve()
+    provenance = evaluation_provenance(cfg, checkpoint_path, root, out)
 
     t0 = time.perf_counter()
     procs, handles = [], []
@@ -214,7 +220,8 @@ def run_multi_gpu(args):
     metrics = None
     if not args.skip_trackeval:
         cmd = trackeval_command(root, cfg["DATA_ROOT"], name, split, tracker_dir, seqmap, parallel_cores=min(8, len(gpus)))
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with (out / "trackeval.log").open("w") as log:
+            subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
         metrics = read_summary(tracker_dir / "pedestrian_summary.txt")
     zip_out = None
     if args.zip_name:
@@ -228,7 +235,8 @@ def run_multi_gpu(args):
     summary = {
         "dataset": name,
         "split": split,
-        "checkpoint": str(args.checkpoint),
+        "checkpoint": str(checkpoint_path),
+        **provenance,
         **inference_settings(cfg, dormant_enabled),
         "dormant_feature_source": ("roi_reid" if used_roi_dormant else "detr") if dormant_enabled else None,
         "l3_parameters": params if dormant_enabled else None,
@@ -240,7 +248,7 @@ def run_multi_gpu(args):
         "total_seconds": time.perf_counter() - t0,
         "metrics": metrics,
     }
-    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if metrics is not None:
         bank_label = f"cos={params['cos_thresh']:.2f}" if dormant_enabled else "no-dormant"
         print(

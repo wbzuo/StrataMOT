@@ -1,4 +1,4 @@
 # P1-2 (DanceTrack): Remove intra-frame Det-Det & Track-Track self-attention.
 SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_dt_e1_3ep.yaml
-RIDE_DECODER_NODE_SELF_ATTN: false
+DECODER_NODE_SELF_ATTN: false
 OUTPUTS_DIR: ./outputs/stratamot/p1_dt_no_node_self_attn

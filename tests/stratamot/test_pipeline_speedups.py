@@ -2,9 +2,9 @@
 import torch
 from torch import nn
 
-from models.stratamot import OursTracker, TrackMemory, TrackRecord
+from models.stratamot import StrataMOT, TrackMemory, TrackRecord
 from models.stratamot.relational_layer import segment_attention
-from tools.stratamot.criterion import RIDECriterion
+from tools.stratamot.criterion import StrataMOTCriterion
 from tools.stratamot.engine import _batched_model_forward, _no_grad_autocast_safe, compute_clip
 from utils.nested_tensor import NestedTensor
 
@@ -18,9 +18,8 @@ def test_segment_attention_detached_amax_matches_exact_softmax_grad():
 
     out = segment_attention(values, logits, indices, count)
     loss = (out * torch.randn_like(out)).sum()
-    g_val, g_log = torch.autograd.grad(loss, (values, logits))
+    torch.autograd.grad(loss, (values, logits))
 
-    # Compare against exact per-segment F.softmax reference.
     v_ref = values.detach().clone().requires_grad_(True)
     l_ref = logits.detach().clone().requires_grad_(True)
     ref_rows = []
@@ -34,7 +33,6 @@ def test_segment_attention_detached_amax_matches_exact_softmax_grad():
     ref_out = torch.stack(ref_rows, dim=0)
     torch.testing.assert_close(out, ref_out, atol=1e-6, rtol=1e-5)
 
-    # Use same upstream gradient to check exact backward match.
     upstream = torch.randn_like(out)
     gv1, gl1 = torch.autograd.grad((segment_attention(values, logits, indices, count) * upstream).sum(), (values, logits))
     gv2, gl2 = torch.autograd.grad((ref_out * upstream).sum(), (v_ref, l_ref))
@@ -45,13 +43,11 @@ def test_segment_attention_detached_amax_matches_exact_softmax_grad():
 def test_all_valid_fast_path_and_last_box_reuse_match_raw_dict():
     torch.manual_seed(19)
     cfg = dict(
-        RIDE_DIM=32, RIDE_HEADS=4, RIDE_FFN_DIM=64, RIDE_DECODER_LAYERS=3,
-        RIDE_TEMPORAL_LAYERS=2, RIDE_USE_RELATIONS=False, RIDE_DECODER_HISTORY=False,
-        RIDE_USE_MOTION_VARIANCE=False, RIDE_USE_MOTION_REFINEMENT=True,
-        RIDE_URAD_COMP_HEAD=True, RIDE_MEMORY_GEOM=True,
-        RIDE_MEMORY_READ_QUALITY=True, RIDE_MEMORY_CLEAN_ANCHOR=True,
+        DETR_HIDDEN_DIM=32, DETR_NUM_HEADS=4, DETR_DIM_FEEDFORWARD=64, NUM_ID_DECODER_LAYERS=3,
+        TEMPORAL_LAYERS=2, USE_ROI_REID=False, COMP_HEAD=True,
+        MEMORY_GEOM=True, MEMORY_READ_QUALITY=True, MEMORY_CLEAN_ANCHOR=True,
     )
-    model = OursTracker(config=cfg, hidden_dim=32)
+    model = StrataMOT(config=cfg, hidden_dim=32)
     mem = TrackMemory(32, history_length=6, max_age=10)
     for tid in range(1, 7):
         r = TrackRecord(
@@ -64,7 +60,6 @@ def test_all_valid_fast_path_and_last_box_reuse_match_raw_dict():
         r.init_buffers(6)
         mem.records.append(r)
 
-    # Compare all_valid=True fast path vs raw dict (all_valid absent) in both forward and backward.
     f1 = torch.randn(8, 32, requires_grad=True)
     f2 = f1.detach().clone().requires_grad_(True)
     boxes = torch.rand(8, 4).clamp(0.1, 0.8)
@@ -84,12 +79,11 @@ def test_all_valid_fast_path_and_last_box_reuse_match_raw_dict():
 def test_batched_context_fast_mode_matches_full_mode():
     torch.manual_seed(23)
     cfg = dict(
-        RIDE_DIM=24, RIDE_HEADS=4, RIDE_FFN_DIM=48, RIDE_DECODER_LAYERS=2,
-        RIDE_TEMPORAL_LAYERS=1, RIDE_USE_RELATIONS=False, RIDE_DECODER_HISTORY=False,
-        RIDE_USE_MOTION_VARIANCE=False, RIDE_URAD_COMP_HEAD=True,
-        RIDE_MEMORY_GEOM=True, RIDE_MEMORY_READ_QUALITY=True, RIDE_MEMORY_CLEAN_ANCHOR=True,
+        DETR_HIDDEN_DIM=24, DETR_NUM_HEADS=4, DETR_DIM_FEEDFORWARD=48, NUM_ID_DECODER_LAYERS=2,
+        TEMPORAL_LAYERS=1, USE_ROI_REID=False, COMP_HEAD=True,
+        MEMORY_GEOM=True, MEMORY_READ_QUALITY=True, MEMORY_CLEAN_ANCHOR=True,
     )
-    model = OursTracker(config=cfg, hidden_dim=24).eval()
+    model = StrataMOT(config=cfg, hidden_dim=24).eval()
     streams = []
     for n_det, n_trk, t_now in ((5, 4, 6.0), (3, 0, 8.0)):
         mem = TrackMemory(24, history_length=5, max_age=10)
@@ -120,7 +114,6 @@ def test_batched_context_fast_mode_matches_full_mode():
 
 
 def test_no_grad_autocast_safe_caches_within_scope_and_preserves_subsequent_grads():
-    """Repeated BF16 calls inside _no_grad_autocast_safe must not poison later grad-enabled Tracker/Detector grads."""
     class _TinyDet(nn.Module):
         def __init__(self, dim=16):
             super().__init__()
@@ -142,18 +135,19 @@ def test_no_grad_autocast_safe_caches_within_scope_and_preserves_subsequent_grad
             return [(torch.arange(len(t["boxes"])), torch.arange(len(t["boxes"]))) for t in targets]
 
         def forward(self, raw, targets, batch_len=1):
-            return {"loss_ce": raw["pred_logits"].square().mean()}, self.matcher(raw, targets)
+            return {
+                "loss_ce": raw["pred_logits"].square().mean() + raw["pred_boxes"].square().mean(),
+            }, self.matcher(raw, targets)
 
     cfg = dict(
-        RIDE_DIM=16, RIDE_HEADS=4, RIDE_FFN_DIM=32, RIDE_DECODER_LAYERS=1,
-        RIDE_TEMPORAL_LAYERS=1, RIDE_USE_RELATIONS=False, RIDE_DECODER_HISTORY=False,
-        RIDE_USE_ROI_REID=False, RIDE_CONTEXT_FRAMES=3, RIDE_HISTORY_LENGTH=5,
-        MISS_TOLERANCE=10, RIDE_TBPTT_STEPS=3, DETR_NUM_TRAIN_FRAMES=2,
-        RIDE_CONTEXT_DETR_CHUNK=1, DET_THRESH=0.3, NEWBORN_THRESH=0.6,
-        RIDE_TEACHER_EPOCHS=1, RIDE_SCHEDULED_EPOCHS=0,
+        DETR_HIDDEN_DIM=16, DETR_NUM_HEADS=4, DETR_DIM_FEEDFORWARD=32, NUM_ID_DECODER_LAYERS=1,
+        TEMPORAL_LAYERS=1, USE_ROI_REID=False, CONTEXT_FRAMES=3, HISTORY_LENGTH=5,
+        MISS_TOLERANCE=10, TBPTT_STEPS=3, DETR_NUM_TRAIN_FRAMES=2,
+        DETR_CONTEXT_CHUNK=1, DET_THRESH=0.3, NEWBORN_THRESH=0.6,
+        TEACHER_EPOCHS=1, SCHEDULED_EPOCHS=0, QUERY_SUPCON_WEIGHT=0.0,
     )
     torch.manual_seed(31)
-    model = OursTracker(detector=_TinyDet(16), config=cfg, hidden_dim=16)
+    model = StrataMOT(detector=_TinyDet(16), config=cfg, hidden_dim=16)
     imgs = torch.randn(2, 6, 3, 8, 8)
     masks = torch.zeros(2, 6, 8, 8, dtype=torch.bool)
     anns = [[{
@@ -165,8 +159,7 @@ def test_no_grad_autocast_safe_caches_within_scope_and_preserves_subsequent_grad
     batch = {"images": NestedTensor(imgs, masks), "annotations": anns, "metas": metas}
 
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, cache_enabled=True):
-        # Multi-chunk DETR + multi-frame Tracker context followed by supervised window in ONE outer autocast scope.
-        loss, _ = compute_clip(model, batch, _TinyCrit(), RIDECriterion(cfg), cfg, epoch=0, start=0, stop=6)
+        loss, _ = compute_clip(model, batch, _TinyCrit(), StrataMOTCriterion(cfg), cfg, epoch=0, start=0, stop=6)
     loss.backward()
 
     for name, param in model.named_parameters():
@@ -177,7 +170,6 @@ def test_no_grad_autocast_safe_caches_within_scope_and_preserves_subsequent_grad
             assert param.grad.isfinite().all(), f"Non-finite grad on {name}"
             assert float(param.grad.abs().max()) > 0.0, f"Zero grad on {name}"
 
-    # Direct nested _no_grad_autocast_safe sanity check for Linear, Conv2d, and GRUCell
     lin = nn.Linear(16, 16)
     conv = nn.Conv2d(3, 8, 3, padding=1)
     gru = nn.GRUCell(16, 16)

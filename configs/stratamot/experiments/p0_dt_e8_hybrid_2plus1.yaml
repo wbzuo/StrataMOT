@@ -1,0 +1,5 @@
+# P0-4b: Strict 2+1 Hybrid DanceTrack reference (2ep Stage A + 1ep Stage B).
+SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_dt_e1_3ep.yaml
+TRAIN_MODE: hybrid
+PARALLEL_EPOCHS: 2
+OUTPUTS_DIR: ./outputs/stratamot/p0_dt_e8_hybrid_2plus1

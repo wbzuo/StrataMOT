@@ -128,7 +128,7 @@ def load_roi_reid_head(
 
     fpn_dim = int(
         app_cfg.get("fpn_dim")
-        or cfg_block.get("RIDE_ROI_REID_FPN_DIM")
+        or cfg_block.get("ROI_REID_FPN_DIM")
         or (state_dict["gated_c234.projs.0.0.weight"].shape[0]
             if "gated_c234.projs.0.0.weight" in state_dict else default_fpn_dim)
     )
@@ -318,7 +318,7 @@ def run_shard(args):
         appearance_head = load_roi_reid_head(
             args.roi_reid_ckpt,
             default_out_dim=int(cfg.get("DETR_HIDDEN_DIM", 256)),
-            default_fpn_dim=int(cfg.get("RIDE_ROI_REID_FPN_DIM", 128)),
+            default_fpn_dim=int(cfg.get("ROI_REID_FPN_DIM", 128)),
         ).to(device).float().eval()
 
     split = args.split or cfg.get("INFERENCE_SPLIT", "val")

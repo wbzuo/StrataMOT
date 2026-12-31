@@ -45,12 +45,12 @@ class DualTimescaleIdentityBank:
         clean_iou_max: float = 0.30,
         clean_score_min: float = 0.50,
         spatial_base: float = 2.0,
-        spatial_vel: float = 1.2,
-        spatial_penalty: float = 0.08,
-        aux_weight: float = 0.35,
+        spatial_vel: float = 0.0,
+        spatial_penalty: float = 0.0,
+        aux_weight: float = 0.0,
         fusion_mode: str = "weighted",
-        restore_anchor: bool = True,
-        restore_query_alpha: float = 0.5,
+        restore_anchor: bool = False,
+        restore_query_alpha: float = 0.0,
         use_roi_reid: bool = True,
     ):
         self.cos_thresh = float(cos_thresh)

@@ -10,52 +10,52 @@ from models.stratamot.assignment import teacher_assignment
 from models.stratamot.model import OursTracker
 from models.stratamot.track_memory import QUALITY_DIM, TrackMemory
 from models.stratamot.track_updater import TrackUpdater
-from tools.stratamot.criterion import RIDECriterion
+from tools.stratamot.criterion import StrataMOTCriterion
 from tools.stratamot.parallel_engine import compute_clip_parallel, rollout_decoupled_memory
 from utils.nested_tensor import NestedTensor
 
 
 def _full_aligned_cfg(**overrides):
     cfg = dict(
-        RIDE_DIM=32,
-        RIDE_HEADS=4,
-        RIDE_FFN_DIM=64,
-        RIDE_TEMPORAL_LAYERS=2,
-        RIDE_TEMPORAL_FFN_DIM=64,
-        RIDE_DECODER_LAYERS=2,
-        RIDE_DECODER_NODE_HEADS=4,
-        RIDE_DECODER_NODE_FFN_DIM=64,
-        RIDE_DECODER_NODE_SELF_ATTN=True,
-        RIDE_PAIR_HISTORY_CROSS_ATTN=True,
-        RIDE_USE_RELATIONS=False,
-        RIDE_DECODER_HISTORY=False,
-        RIDE_USE_HISTORY=True,
-        RIDE_USE_MOTION=True,
-        RIDE_USE_MOTION_VARIANCE=False,
-        RIDE_USE_MOTION_REFINEMENT=False,
-        RIDE_MOTION_DAMPING="adaptive",
-        RIDE_MOTION_DAMPING_INIT_BIAS=0.85,
-        RIDE_MEMORY_GEOM=True,
-        RIDE_MEMORY_GEOM_KEYS_ONLY=True,
-        RIDE_MEMORY_READ_QUALITY=True,
-        RIDE_MEMORY_CLEAN_ANCHOR=True,
-        RIDE_MEMORY_TALKING_HEADS=False,
-        RIDE_URAD_COMP_HEAD=True,
-        RIDE_CLEAN_RESIDUAL_GATE=True,
-        RIDE_CLEAN_GATE_INIT_BIAS=0.5,
-        RIDE_L1_DECOUPLED_STATE=True,
-        RIDE_VELOCITY_EMA=0.6,
-        RIDE_HISTORY_LENGTH=8,
+        DETR_HIDDEN_DIM=32,
+        DETR_NUM_HEADS=4,
+        DETR_DIM_FEEDFORWARD=64,
+        TEMPORAL_LAYERS=2,
+        TEMPORAL_FFN_DIM=64,
+        NUM_ID_DECODER_LAYERS=2,
+        DECODER_NODE_HEADS=4,
+        DECODER_NODE_FFN_DIM=64,
+        DECODER_NODE_SELF_ATTN=True,
+        PAIR_HISTORY_CROSS_ATTN=True,
+        
+        
+        USE_HISTORY=True,
+        USE_MOTION=True,
+        USE_MOTION_VARIANCE=False,
+        USE_MOTION_REFINEMENT=False,
+        MOTION_DAMPING="adaptive",
+        MOTION_DAMPING_INIT_BIAS=0.85,
+        MEMORY_GEOM=True,
+        MEMORY_GEOM_KEYS_ONLY=True,
+        MEMORY_READ_QUALITY=True,
+        MEMORY_CLEAN_ANCHOR=True,
+        
+        COMP_HEAD=True,
+        CLEAN_RESIDUAL_GATE=True,
+        CLEAN_GATE_INIT_BIAS=0.5,
+        L1_DECOUPLED_STATE=True,
+        VELOCITY_EMA=0.6,
+        HISTORY_LENGTH=8,
         MISS_TOLERANCE=4,
-        RIDE_TOPK_DET=4,
-        RIDE_TOPK_TRACK=4,
-        RIDE_ANCHOR_GRACE_FRAMES=3.0,
-        RIDE_ANCHOR_HALFLIFE=2.0,
+        TOPK_DET=4,
+        TOPK_TRACK=4,
+        ANCHOR_GRACE_FRAMES=3.0,
+        ANCHOR_HALFLIFE=2.0,
         NEWBORN_THRESH=0.3,
         DET_THRESH=0.1,
-        RIDE_MAX_DETECTIONS=20,
-        RIDE_DETACH_DET_BOXES_SCORES=True,
-        RIDE_USE_ROI_REID=False,
+        DETR_NUM_QUERIES=20,
+        DETACH_DET_BOXES_SCORES=True,
+        USE_ROI_REID=False,
     )
     cfg.update(overrides)
     return cfg
@@ -64,16 +64,16 @@ def _full_aligned_cfg(**overrides):
 def test_zero_init_identity_and_geom_keys_only():
     torch.manual_seed(7)
     base_cfg = _full_aligned_cfg(
-        RIDE_DECODER_NODE_SELF_ATTN=False,
-        RIDE_PAIR_HISTORY_CROSS_ATTN=False,
-        RIDE_MEMORY_GEOM_KEYS_ONLY=False,
-        RIDE_L1_DECOUPLED_STATE=False,
-        RIDE_CLEAN_RESIDUAL_GATE=False,
+        DECODER_NODE_SELF_ATTN=False,
+        PAIR_HISTORY_CROSS_ATTN=False,
+        MEMORY_GEOM_KEYS_ONLY=False,
+        L1_DECOUPLED_STATE=False,
+        CLEAN_RESIDUAL_GATE=False,
     )
     m_base = OursTracker(config=base_cfg, hidden_dim=32).eval()
 
     # Enabling zero-init pair_history_cross_attn produces exact identity at init.
-    m_ph = OursTracker(config=dict(base_cfg, RIDE_PAIR_HISTORY_CROSS_ATTN=True), hidden_dim=32).eval()
+    m_ph = OursTracker(config=dict(base_cfg, PAIR_HISTORY_CROSS_ATTN=True), hidden_dim=32).eval()
     m_ph.load_state_dict(m_base.state_dict(), strict=False)
 
     torch.manual_seed(11)
@@ -107,8 +107,8 @@ def test_zero_init_identity_and_geom_keys_only():
     assert (o_base["miss_logits"] - o_ph["miss_logits"]).abs().max().item() == 0.0
 
     # geom_keys_only=True keeps values unaffected by box shifts when attention weights are uniform.
-    enc_only = OursTracker(config=dict(base_cfg, RIDE_MEMORY_GEOM_KEYS_ONLY=True), hidden_dim=32).temporal_encoder.eval()
-    enc_both = OursTracker(config=dict(base_cfg, RIDE_MEMORY_GEOM_KEYS_ONLY=False), hidden_dim=32).temporal_encoder.eval()
+    enc_only = OursTracker(config=dict(base_cfg, MEMORY_GEOM_KEYS_ONLY=True), hidden_dim=32).temporal_encoder.eval()
+    enc_both = OursTracker(config=dict(base_cfg, MEMORY_GEOM_KEYS_ONLY=False), hidden_dim=32).temporal_encoder.eval()
     enc_only.load_state_dict(enc_both.state_dict(), strict=True)
     with torch.no_grad():
         nn.init.normal_(enc_only.geom_proj.weight, std=0.5)
@@ -164,7 +164,7 @@ def test_forward_batched_frames_matches_single_frame_exact():
             nn.init.normal_(layer.track_ffn[-1].weight, std=0.1)
         nn.init.normal_(model.pair_hist_out.weight, std=0.1)
 
-    d, k = 32, cfg["RIDE_HISTORY_LENGTH"]
+    d, k = 32, cfg["HISTORY_LENGTH"]
     stream_specs = [(4, 0), (5, 3), (3, 6), (0, 2), (6, 5), (2, 2)]
     singles = []
     det_f_l, det_b_l, det_s_l = [], [], []
@@ -259,7 +259,7 @@ def test_forward_batched_frames_matches_single_frame_exact():
 def test_rollout_decoupled_memory_matches_online_updater_exact():
     """Verify vectorized rollout_decoupled_memory matches frame-by-frame TrackMemory + TrackUpdater."""
     torch.manual_seed(99)
-    cfg = _full_aligned_cfg(MISS_TOLERANCE=3, RIDE_HISTORY_LENGTH=4, RIDE_ANCHOR_GRACE_FRAMES=2.0, RIDE_ANCHOR_HALFLIFE=2.0)
+    cfg = _full_aligned_cfg(MISS_TOLERANCE=3, HISTORY_LENGTH=4, ANCHOR_GRACE_FRAMES=2.0, ANCHOR_HALFLIFE=2.0)
     model = OursTracker(config=cfg, hidden_dim=32).eval()
     with torch.no_grad():
         nn.init.normal_(model.clean_write_gate[-1].weight, std=0.2)
@@ -282,11 +282,12 @@ def test_rollout_decoupled_memory_matches_online_updater_exact():
     obj_scores = torch.rand(num_objs, t_len).clamp(0.5, 0.99)
 
     # 1. Run online frame-by-frame TrackMemory + TrackUpdater + model.forward.
+    from models.stratamot.track_memory import active_max_age
     mem = TrackMemory(
-        hidden_dim=dim, history_length=cfg["RIDE_HISTORY_LENGTH"], max_age=cfg["MISS_TOLERANCE"],
-        anchor_grace_frames=cfg["RIDE_ANCHOR_GRACE_FRAMES"], anchor_halflife=cfg["RIDE_ANCHOR_HALFLIFE"],
+        hidden_dim=dim, history_length=cfg["HISTORY_LENGTH"], max_age=active_max_age(cfg),
+        anchor_grace_frames=cfg["ANCHOR_GRACE_FRAMES"], anchor_halflife=cfg["ANCHOR_HALFLIFE"],
     )
-    updater = TrackUpdater(min_birth_score=0.0, velocity_ema=cfg["RIDE_VELOCITY_EMA"])
+    updater = TrackUpdater(min_birth_score=0.0, velocity_ema=cfg["VELOCITY_EMA"])
     online_outs = []
     obs_max_iou = torch.zeros(num_objs, t_len)
     with torch.no_grad():
@@ -415,22 +416,22 @@ def test_compute_clip_parallel_end_to_end_and_frozen_gradients():
     dim = 32
     cfg = _full_aligned_cfg(
         DETR_NUM_TRAIN_FRAMES=2,
-        RIDE_PARALLEL_GROUPS=3,
-        RIDE_PARALLEL_FRAME_CHUNK=8,
-        RIDE_OVERLAP_SWITCH_PROB=0.5,
-        RIDE_OVERLAP_SWITCH_IOU=0.1,
-        RIDE_PARALLEL_OCCLUSION_PROB=0.5,
-        RIDE_BIRTH_DROP_TRACK_PROB=0.25,
-        RIDE_QUERY_SUPCON_WEIGHT=0.2,
-        RIDE_QUERY_SUPCON_USE_CONTEXT=True,
-        RIDE_QUERY_SUPCON_ORTH=True,
-        RIDE_USE_ROI_REID=False,
-        RIDE_ASSOC_LOSS_WEIGHT=1.0,
-        RIDE_COARSE_LOSS_WEIGHT=0.1,
-        RIDE_BIRTH_LOSS_WEIGHT=0.2,
-        RIDE_UNMATCHED_LOSS_WEIGHT=0.2,
-        RIDE_MISS_LOSS_WEIGHT=0.1,
-        RIDE_MOTION_LOSS_WEIGHT=0.1,
+        AUG_NUM_GROUPS=3,
+        PARALLEL_FRAME_CHUNK=8,
+        OVERLAP_SWITCH_PROB=0.5,
+        OVERLAP_SWITCH_IOU=0.1,
+        AUG_TRAJECTORY_OCCLUSION_PROB=0.5,
+        BIRTH_DROP_TRACK_PROB=0.25,
+        QUERY_SUPCON_WEIGHT=0.2,
+        QUERY_SUPCON_USE_CONTEXT=True,
+        QUERY_SUPCON_ORTH=True,
+        USE_ROI_REID=False,
+        ID_LOSS_WEIGHT=1.0,
+        COARSE_LOSS_WEIGHT=0.1,
+        BIRTH_LOSS_WEIGHT=0.2,
+        UNMATCHED_LOSS_WEIGHT=0.2,
+        MISS_LOSS_WEIGHT=0.1,
+        MOTION_LOSS_WEIGHT=0.1,
     )
     b, t_len = 1, 6
     imgs = torch.randn(b, t_len, 3, 16, 16)
@@ -451,7 +452,7 @@ def test_compute_clip_parallel_end_to_end_and_frozen_gradients():
         for layer in model.layers:
             nn.init.normal_(layer.det_self_attn.out_proj.weight, std=0.05)
             nn.init.normal_(layer.track_self_attn.out_proj.weight, std=0.05)
-    loss, rec = compute_clip_parallel(model, batch, _DummyDetCriterion(), RIDECriterion(cfg), cfg, epoch=0)
+    loss, rec = compute_clip_parallel(model, batch, _DummyDetCriterion(), StrataMOTCriterion(cfg), cfg, epoch=0)
     assert math.isfinite(float(loss.detach()))
     assert rec["supervised_frames"] == float(b * 3 * t_len)
     loss.backward()
@@ -464,12 +465,12 @@ def test_compute_clip_parallel_end_to_end_and_frozen_gradients():
     assert model.layers[0].track_self_attn.out_proj.weight.grad is not None
 
     # 2. Frozen DETR mode.
-    cfg_frz = dict(cfg, DETR_PEFT_MODE="frozen", DETR_NUM_TRAIN_FRAMES=0, RIDE_QUERY_SUPCON_WEIGHT=0.0)
+    cfg_frz = dict(cfg, DETR_PEFT_MODE="frozen", DETR_NUM_TRAIN_FRAMES=0, QUERY_SUPCON_WEIGHT=0.0)
     det2 = _DummyDetector(dim=dim, num_queries=8)
     for p in det2.parameters():
         p.requires_grad_(False)
     model2 = OursTracker(detector=det2, config=cfg_frz, hidden_dim=dim)
-    loss2, rec2 = compute_clip_parallel(model2, batch, _DummyDetCriterion(), RIDECriterion(cfg_frz), cfg_frz, epoch=0)
+    loss2, rec2 = compute_clip_parallel(model2, batch, _DummyDetCriterion(), StrataMOTCriterion(cfg_frz), cfg_frz, epoch=0)
     assert math.isfinite(float(loss2.detach()))
     loss2.backward()
     assert all(p.grad is None for p in model2.detector.parameters())
@@ -477,21 +478,21 @@ def test_compute_clip_parallel_end_to_end_and_frozen_gradients():
 
 
 def test_ride_criterion_forward_batched_matches_per_stream_exact():
-    """Verify vectorized RIDECriterion.forward_batched matches per-stream RIDECriterion to < 1e-5."""
+    """Verify vectorized StrataMOTCriterion.forward_batched matches per-stream StrataMOTCriterion to < 1e-5."""
     torch.manual_seed(404)
     cfg = _full_aligned_cfg(
-        RIDE_ASSOC_LOSS_WEIGHT=1.0,
-        RIDE_COARSE_LOSS_WEIGHT=0.1,
-        RIDE_UNMATCHED_LOSS_WEIGHT=0.2,
-        RIDE_BIRTH_LOSS_WEIGHT=0.2,
-        RIDE_MISS_LOSS_WEIGHT=0.1,
-        RIDE_MOTION_LOSS_WEIGHT=0.1,
-        RIDE_BIRTH_ALIGN_SCORE=True,
-        RIDE_BIRTH_LOGIT_CAP=2.0,
-        RIDE_BIRTH_CAP_WEIGHT=0.05,
-        RIDE_ASSOC_LABEL_SMOOTHING=0.05,
+        ID_LOSS_WEIGHT=1.0,
+        COARSE_LOSS_WEIGHT=0.1,
+        UNMATCHED_LOSS_WEIGHT=0.2,
+        BIRTH_LOSS_WEIGHT=0.2,
+        MISS_LOSS_WEIGHT=0.1,
+        MOTION_LOSS_WEIGHT=0.1,
+        BIRTH_ALIGN_SCORE=True,
+        BIRTH_LOGIT_CAP=2.0,
+        BIRTH_CAP_WEIGHT=0.05,
+        ASSOC_LABEL_SMOOTHING=0.05,
     )
-    crit = RIDECriterion(cfg)
+    crit = StrataMOTCriterion(cfg)
     stream_specs = [(4, 0), (5, 3), (3, 5), (0, 2), (6, 4)]
     s_cnt = len(stream_specs)
     n_max = max(n for n, _ in stream_specs)
@@ -687,9 +688,9 @@ def test_real_set_criterion_full_clip_norm_and_unified_matcher():
     model_ours = OursTracker(detector=det_ours, config=_full_aligned_cfg(), hidden_dim=dim)
     cfg_ours = _full_aligned_cfg(
         DETR_NUM_TRAIN_FRAMES=4,
-        RIDE_DETR_FULL_CLIP_NORM=True,
-        RIDE_MATCHER_SOURCE="official_aux",
-        RIDE_CONTEXT_DETR_CHUNK=4,
+        DETR_FULL_CLIP_NORM=True,
+        MATCHER_SOURCE="official_aux",
+        DETR_CONTEXT_CHUNK=4,
     )
     random.seed(12345)
     total_ours = det_ours.final_logits.sum() * 0.0
@@ -737,11 +738,11 @@ def test_real_set_criterion_full_clip_norm_and_unified_matcher():
         assert torch.equal(q_o, q_r) and torch.equal(g_o, g_r), f"matcher mismatch at t={t}"
     assert int(matches_ours[0][0][0][0]) == 1  # aux layer won Q1
 
-    # 3. Also verify RIDE_MATCHER_SOURCE="final" unifies ALL 10 frames onto final layer (Q0).
+    # 3. Also verify MATCHER_SOURCE="final" unifies ALL 10 frames onto final layer (Q0).
     det_fin = _IndexedDet()
     det_fin.load_state_dict(det_ours.state_dict())
     model_fin = OursTracker(detector=det_fin, config=_full_aligned_cfg(), hidden_dim=dim)
-    cfg_fin = dict(cfg_ours, RIDE_MATCHER_SOURCE="final")
+    cfg_fin = dict(cfg_ours, MATCHER_SOURCE="final")
     random.seed(12345)
     _, matches_fin, _, _, _, _ = _run_parallel_detr(
         model_fin, batch, det_crit, cfg_fin, total=det_fin.final_logits.sum() * 0.0, metrics={}
@@ -753,7 +754,7 @@ def test_real_set_criterion_full_clip_norm_and_unified_matcher():
 
 
 def test_dormant_p0_freeze_and_no_l3_toggle():
-    """Verify frozen P0 has spatial_vel=0 and --no-dormant / RIDE_DORMANT_ENABLED=false truly disables L3."""
+    """Verify frozen P0 has spatial_vel=0 and --no-dormant / DORMANT_ENABLED=false truly disables L3."""
     import argparse
     from tools.stratamot.dormant_bank import (
         add_dormant_arguments,
@@ -764,22 +765,22 @@ def test_dormant_p0_freeze_and_no_l3_toggle():
 
     cfg_p0 = dict(
         MISS_TOLERANCE=30,
-        RIDE_DORMANT_ENABLED=True,
-        RIDE_DORMANT_USE_ROI_REID=True,
-        RIDE_DORMANT_COS_THRESH=0.60,
-        RIDE_DORMANT_ZSCORE_THRESH=1.0,
-        RIDE_DORMANT_MIN_MARGIN=0.03,
-        RIDE_DORMANT_AGE_MULT=8.0,
-        RIDE_DORMANT_MAX_SIZE=64,
-        RIDE_DORMANT_DUAL_EMA_MODE="max",
-        RIDE_DORMANT_MIN_CLEAN_OBS=5,
-        RIDE_DORMANT_CLEAN_IOU_MAX=0.30,
-        RIDE_DORMANT_CLEAN_SCORE_MIN=0.50,
-        RIDE_DORMANT_AUX_WEIGHT=0.0,
-        RIDE_DORMANT_SPATIAL_VEL=0.0,
-        RIDE_DORMANT_SPATIAL_PENALTY=0.0,
-        RIDE_DORMANT_RESTORE_ANCHOR=False,
-        RIDE_DORMANT_RESTORE_QUERY_ALPHA=0.0,
+        DORMANT_ENABLED=True,
+        DORMANT_USE_ROI_REID=True,
+        DORMANT_COS_THRESH=0.60,
+        DORMANT_ZSCORE_THRESH=1.0,
+        DORMANT_MIN_MARGIN=0.03,
+        DORMANT_AGE_MULT=8.0,
+        DORMANT_MAX_SIZE=64,
+        DORMANT_DUAL_EMA_MODE="max",
+        DORMANT_MIN_CLEAN_OBS=5,
+        DORMANT_CLEAN_IOU_MAX=0.30,
+        DORMANT_CLEAN_SCORE_MIN=0.50,
+        DORMANT_AUX_WEIGHT=0.0,
+        DORMANT_SPATIAL_VEL=0.0,
+        DORMANT_SPATIAL_PENALTY=0.0,
+        DORMANT_RESTORE_ANCHOR=False,
+        DORMANT_RESTORE_QUERY_ALPHA=0.0,
     )
     params = resolve_dormant_parameters(cfg_p0)
     assert params["spatial_vel"] == 0.0
@@ -791,14 +792,14 @@ def test_dormant_p0_freeze_and_no_l3_toggle():
     parser = argparse.ArgumentParser()
     add_dormant_arguments(parser)
 
-    # 1. --no-dormant MUST disable L3 even when YAML has RIDE_DORMANT_ENABLED=True.
+    # 1. --no-dormant MUST disable L3 even when YAML has DORMANT_ENABLED=True.
     args_off = parser.parse_args(["--no-dormant"])
     assert build_dormant_bank(cfg_p0, args_off) is None
     assert "--no-dormant" in dormant_cli_overrides(args_off)
 
-    # 2. Explicit RIDE_DORMANT_ENABLED=False in YAML with empty CLI args MUST disable L3.
+    # 2. Explicit DORMANT_ENABLED=False in YAML with empty CLI args MUST disable L3.
     args_empty = parser.parse_args([])
-    assert build_dormant_bank(dict(cfg_p0, RIDE_DORMANT_ENABLED=False), args_empty) is None
+    assert build_dormant_bank(dict(cfg_p0, DORMANT_ENABLED=False), args_empty) is None
 
     # 3. Default enabled config builds bank with spatial_vel == 0.0.
     bank = build_dormant_bank(cfg_p0, args_empty)
@@ -806,7 +807,7 @@ def test_dormant_p0_freeze_and_no_l3_toggle():
 
 
 def test_official_trajectory_consumption_in_parallel_engine():
-    """Verify RIDE_PARALLEL_USE_OFFICIAL_TRAJ directly consumes MOTIP TurnIntoTrajectoryAndUnknown fields."""
+    """Verify PARALLEL_USE_OFFICIAL_TRAJ directly consumes MOTIP TurnIntoTrajectoryAndUnknown fields."""
     from tools.stratamot.parallel_engine import build_perturbed_trajectory_groups
 
     dim, t_len, g_cnt, n_slots = 8, 4, 2, 2
@@ -836,7 +837,7 @@ def test_official_trajectory_consumption_in_parallel_engine():
             unknown_id_masks=torch.zeros((g_cnt, 1, n_slots), dtype=torch.bool),
         ))
 
-    cfg = dict(RIDE_PARALLEL_USE_OFFICIAL_TRAJ=True, RIDE_PARALLEL_GROUPS=2, RIDE_OVERLAP_SWITCH_PROB=0.0)
+    cfg = dict(PARALLEL_USE_OFFICIAL_TRAJ=True, AUG_NUM_GROUPS=2, OVERLAP_SWITCH_PROB=0.0)
     traj = build_perturbed_trajectory_groups(sel_bt, ids_bt, iou_bt, ft_bt, cfg, annotations=anns)
     assert traj["num_u"] == 4
     # Group 0, track 0 (gt 10): occluded at t=1
@@ -855,9 +856,9 @@ def test_grouped_pair_history_cross_attn_exact_parity():
     torch.manual_seed(123)
     dim, heads, hist_k = 32, 4, 12
     cfg = dict(
-        RIDE_DIM=dim, RIDE_HEADS=heads, RIDE_FFN_DIM=64, RIDE_TEMPORAL_LAYERS=1, RIDE_DECODER_LAYERS=1,
-        RIDE_DECODER_HISTORY=False,
-        RIDE_PAIR_HISTORY_CROSS_ATTN=True, RIDE_MEMORY_CLEAN_ANCHOR=True, RIDE_MEMORY_READ_QUALITY=True,
+        DETR_HIDDEN_DIM=dim, DETR_NUM_HEADS=heads, DETR_DIM_FEEDFORWARD=64, TEMPORAL_LAYERS=1, NUM_ID_DECODER_LAYERS=1,
+        
+        PAIR_HISTORY_CROSS_ATTN=True, MEMORY_CLEAN_ANCHOR=True, MEMORY_READ_QUALITY=True,
     )
     model = OursTracker(detector=None, config=cfg).train()
     with torch.no_grad():
@@ -932,7 +933,7 @@ def test_grouped_pair_history_cross_attn_exact_parity():
 
     ref_out, ref_in_g, ref_p_g = _run_case(_naive_ref)
     for use_ckpt in (False, True):
-        model.config["RIDE_PAIR_HIST_CKPT"] = use_ckpt
+        model.config["PAIR_HIST_CKPT"] = use_ckpt
         def _grouped(d_, h_, f_, af_):
             mem = dict(
                 queries=torch.zeros(m, dim), features=f_, masks=masks, times=times, current_time=ct,
@@ -954,7 +955,7 @@ def test_grouped_pair_history_cross_attn_exact_parity():
 
 
 def test_roi_reid_checkpoint_parity_after_pop():
-    """Verify RIDE_ROI_REID_CKPT=True matches False exactly even after caller pops backbone features."""
+    """Verify ROI_REID_CKPT=True matches False exactly even after caller pops backbone features."""
     from models.stratamot.appearance import PureVisualAppearanceHead
 
     torch.manual_seed(321)
@@ -995,20 +996,20 @@ def test_roi_reid_checkpoint_parity_after_pop():
 
 
 def test_unified_decoder_and_coarse_geom_ckpt_parity():
-    """Verify unified RIDE_DECODER_CKPT_EDGE_THRESH=1 + RIDE_COARSE_GEOM_CKPT match uncheckpointed grads."""
+    """Verify unified USE_DECODER_CHECKPOINT=True + COARSE_GEOM_CKPT match uncheckpointed grads."""
     from models.stratamot.model import OursTracker
 
     torch.manual_seed(456)
     dim = 32
     cfg_base = dict(
-        RIDE_DIM=dim, RIDE_HEADS=4, RIDE_FFN_DIM=64, RIDE_TEMPORAL_LAYERS=1, RIDE_TEMPORAL_FFN_DIM=64,
-        RIDE_DECODER_LAYERS=2, RIDE_DECODER_NODE_HEADS=4, RIDE_DECODER_NODE_FFN_DIM=64,
-        RIDE_DECODER_NODE_SELF_ATTN=True, RIDE_PAIR_HISTORY_CROSS_ATTN=True,
-        RIDE_DECODER_HISTORY=False, RIDE_URAD_COMP_HEAD=True,
-        RIDE_USE_MOTION_VARIANCE=False, RIDE_USE_MOTION_REFINEMENT=False,
-        RIDE_DECODER_CKPT_EDGE_THRESH=0, RIDE_COARSE_GEOM_CKPT=False,
+        DETR_HIDDEN_DIM=dim, DETR_NUM_HEADS=4, DETR_DIM_FEEDFORWARD=64, TEMPORAL_LAYERS=1, TEMPORAL_FFN_DIM=64,
+        NUM_ID_DECODER_LAYERS=2, DECODER_NODE_HEADS=4, DECODER_NODE_FFN_DIM=64,
+        DECODER_NODE_SELF_ATTN=True, PAIR_HISTORY_CROSS_ATTN=True,
+         COMP_HEAD=True,
+        USE_MOTION_VARIANCE=False, USE_MOTION_REFINEMENT=False,
+        USE_DECODER_CHECKPOINT=False, COARSE_GEOM_CKPT=False,
     )
-    cfg_ckpt = dict(cfg_base, RIDE_DECODER_CKPT_EDGE_THRESH=1, RIDE_COARSE_GEOM_CKPT=True)
+    cfg_ckpt = dict(cfg_base, USE_DECODER_CHECKPOINT=True, COARSE_GEOM_CKPT=True)
     m_base = OursTracker(detector=None, config=cfg_base).train()
     m_ckpt = OursTracker(detector=None, config=cfg_ckpt).train()
     m_ckpt.load_state_dict(m_base.state_dict())
@@ -1057,10 +1058,10 @@ def test_official_motip_detr_order_and_auto_chunking():
 
     assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5}, num_frames=26, batch_size=1) == 20
     assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 0}, num_frames=26, batch_size=1) == 26
-    assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5, "RIDE_CONTEXT_DETR_CHUNK": 10}, num_frames=26) == 10
+    assert resolve_detr_context_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5, "DETR_CONTEXT_CHUNK": 10}, num_frames=26) == 10
     assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5}, total_grad_frames=4) == 0
     assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5}, total_grad_frames=6) == 5
-    assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5, "RIDE_DETR_GRAD_CHUNK": 2}, total_grad_frames=4) == 2
+    assert resolve_detr_grad_chunk({"DETR_NUM_CHECKPOINT_FRAMES": 5, "DETR_GRAD_CHUNK": 2}, total_grad_frames=4) == 2
 
     torch.manual_seed(0)
     random.seed(0)
@@ -1073,12 +1074,12 @@ def test_official_motip_detr_order_and_auto_chunking():
             return super().forward(nested)
 
     cfg = _full_aligned_cfg(
-        RIDE_DIM=dim, DETR_NUM_TRAIN_FRAMES=2, DETR_NUM_CHECKPOINT_FRAMES=2,
-        RIDE_USE_ROI_REID=False, RIDE_USE_PAIR_REID=False, RIDE_PARALLEL_GROUPS=2,
+        DETR_HIDDEN_DIM=dim, DETR_NUM_TRAIN_FRAMES=2, DETR_NUM_CHECKPOINT_FRAMES=2,
+        USE_ROI_REID=False, USE_PAIR_REID=False, AUG_NUM_GROUPS=2,
     )
-    cfg.pop("RIDE_CONTEXT_DETR_CHUNK", None)
-    cfg.pop("RIDE_DETR_GRAD_CHUNK", None)
-    cfg.pop("RIDE_PARALLEL_FRAME_CHUNK", None)
+    cfg.pop("DETR_CONTEXT_CHUNK", None)
+    cfg.pop("DETR_GRAD_CHUNK", None)
+    cfg.pop("PARALLEL_FRAME_CHUNK", None)
 
     model = OursTracker(detector=_OrderSpyDetector(dim=dim), config=cfg, hidden_dim=dim).train()
     det_crit = _DummyDetCriterion()
@@ -1107,7 +1108,7 @@ def test_official_motip_detr_order_and_auto_chunking():
         return orig_fwd(*args, **kwargs)
 
     model.forward_batched_frames = _spy_batched
-    crit = RIDECriterion(cfg)
+    crit = StrataMOTCriterion(cfg)
     compute_clip_parallel(model, batch, det_crit, crit, cfg, run_diagnostics=False)
     assert dec_batch_sizes == [1 * 2 * 6], f"Expected single full-window decode of 12 streams, got {dec_batch_sizes}"
 
@@ -1123,29 +1124,29 @@ def test_official_config_fallback_and_checkpoint_compat():
         cfg = load_config(f"configs/stratamot/{ds}.yaml")
         assert resolve_history_length(cfg) == expected_h
         assert resolve_max_detections(cfg) == 300
-        assert resolve_assignment_protocol(cfg) == "hungarian"
+        assert resolve_assignment_protocol(cfg) == "object-max"
         assert DetectionAdapter(config=cfg).max_detections == 300
         mem = UnifiedIdentityMemory.from_config(cfg)
         assert mem.active.history_length == expected_h
-        assert mem.updater.assignment.protocol == "hungarian"
-        old_ckpt_cfg = dict(cfg, RIDE_HISTORY_LENGTH=expected_h, RIDE_MAX_DETECTIONS=300)
+        assert mem.updater.assignment.protocol == "object-max"
+        old_ckpt_cfg = dict(cfg, HISTORY_LENGTH=expected_h, DETR_NUM_QUERIES=300)
         validate_model_config(old_ckpt_cfg, cfg)
-        obj_cfg = load_config(f"configs/stratamot/{ds}_object_max.yaml")
-        assert resolve_assignment_protocol(obj_cfg) == "object-max"
+        hung_cfg = load_config(f"configs/stratamot/{ds}_hungarian.yaml")
+        assert resolve_assignment_protocol(hung_cfg) == "hungarian"
 
     slim_dt = load_config("configs/stratamot/dancetrack.yaml")
-    override_cfg = dict(slim_dt, RIDE_HISTORY_LENGTH=15, RIDE_MAX_DETECTIONS=120, RIDE_ASSIGNMENT_PROTOCOL="object-max")
+    override_cfg = dict(slim_dt, HISTORY_LENGTH=15, DETR_NUM_QUERIES=120, ASSIGNMENT_PROTOCOL="hungarian")
     assert resolve_history_length(override_cfg) == 15
     assert resolve_max_detections(override_cfg) == 120
-    assert resolve_assignment_protocol(override_cfg) == "object-max"
+    assert resolve_assignment_protocol(override_cfg) == "hungarian"
 
-    old_dt = dict(slim_dt, RIDE_HISTORY_LENGTH=29, RIDE_MAX_DETECTIONS=300)
+    old_dt = dict(slim_dt, HISTORY_LENGTH=29, DETR_NUM_QUERIES=300)
     bad_cfg = dict(slim_dt, MISS_TOLERANCE=20)
     try:
         validate_model_config(old_dt, bad_cfg)
         raise AssertionError("Expected ValueError on mismatched effective history length")
     except ValueError as exc:
-        assert "RIDE_HISTORY_LENGTH" in str(exc)
+        assert "HISTORY_LENGTH" in str(exc)
 
 
 def test_batched_roi_reid_and_packed_rollout_exact_parity():
@@ -1169,7 +1170,7 @@ def test_batched_roi_reid_and_packed_rollout_exact_parity():
             assert (batched[pos] - ref).abs().max().item() < 1e-5
 
     # Verify return_packed=True matches return_packed=False snapshots and gradients identically.
-    cfg = _full_aligned_cfg(MISS_TOLERANCE=3, RIDE_HISTORY_LENGTH=4, RIDE_ANCHOR_GRACE_FRAMES=2.0, RIDE_ANCHOR_HALFLIFE=2.0)
+    cfg = _full_aligned_cfg(MISS_TOLERANCE=3, HISTORY_LENGTH=4, ANCHOR_GRACE_FRAMES=2.0, ANCHOR_HALFLIFE=2.0)
     m1 = OursTracker(config=cfg, hidden_dim=32).train()
     m2 = OursTracker(config=cfg, hidden_dim=32).train()
     m2.load_state_dict(m1.state_dict())
@@ -1200,7 +1201,7 @@ def test_batched_roi_reid_and_packed_rollout_exact_parity():
     assert mh1 == mh2
     loss1 = sum(s["queries"].sum() + s["features"].sum() + s["anchor_features"].sum() for s in snaps if s is not None)
     loss2 = packed["mem"]["queries"].sum() + packed["mem"]["features"].sum() + packed["mem"]["anchor_features"].sum()
-    assert abs(float(loss1) - float(loss2)) < 1e-4
+    assert abs(float(loss1.detach()) - float(loss2.detach())) < 1e-4
     loss1.backward()
     loss2.backward()
     assert torch.isfinite(f_pack.grad).all()

@@ -1,6 +1,6 @@
 # P1-4 Arm D (DanceTrack): occ=0.5, rand_switch=0.0, overlap_switch=0.25 (StrataMOT IoU-gated switch)
 SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_dt_e1_3ep.yaml
-RIDE_PARALLEL_OCCLUSION_PROB: 0.5
-RIDE_PARALLEL_SWITCH_PROB: 0.0
-RIDE_OVERLAP_SWITCH_PROB: 0.25
+AUG_TRAJECTORY_OCCLUSION_PROB: 0.5
+AUG_TRAJECTORY_SWITCH_PROB: 0.0
+OVERLAP_SWITCH_PROB: 0.25
 OUTPUTS_DIR: ./outputs/stratamot/p1_dt_pert_D_occ_ovsw

@@ -1,92 +1,74 @@
-"""Reuse the original detector without constructing an identity vocabulary."""
+"""Reuse official Deformable DETR detector without constructing an identity vocabulary."""
 from pathlib import Path
 
 
 def validate_model_config(saved, current):
     """Tensor shapes alone cannot detect an ablation or pruning-policy change."""
     keys = (
-        "RIDE_DIM", "RIDE_HEADS", "RIDE_TEMPORAL_LAYERS", "RIDE_TEMPORAL_FFN_DIM", "RIDE_DECODER_LAYERS",
-        "RIDE_FFN_DIM", "RIDE_DECODER_NODE_HEADS", "RIDE_DECODER_NODE_FFN_DIM", "RIDE_DECODER_NODE_SELF_ATTN",
-        "RIDE_PAIR_HISTORY_CROSS_ATTN",
-        "RIDE_TOPK_DET", "RIDE_TOPK_TRACK", "RIDE_HISTORY_LENGTH", "RIDE_MAX_DETECTIONS",
-        "RIDE_USE_HISTORY", "RIDE_DECODER_HISTORY", "RIDE_USE_MOTION",
-        "RIDE_USE_MOTION_VARIANCE", "RIDE_USE_MOTION_REFINEMENT", "RIDE_MOTION_DAMPING",
-        "RIDE_RECURSIVE_QUERY", "RIDE_CLEAN_RESIDUAL_GATE", "RIDE_L1_DECOUPLED_STATE",
-        "RIDE_L1_TYPE", "RIDE_L1_EMA_ALPHA",
-        "RIDE_VELOCITY_EMA", "RIDE_USE_ROI_REID", "RIDE_USE_PAIR_REID", "RIDE_USE_REID_GATE_BIAS",
-        "RIDE_ROI_RERANK", "RIDE_ROI_REID_FPN_DIM", "RIDE_ROI_REID_RES_BLOCKS", "RIDE_ROI_REID_PROJ_DIM",
-        "RIDE_DET_NODE_SCORE", "RIDE_QUERY_SUPCON_PROJ", "RIDE_QUERY_SUPCON_PROJ_MODE",
-        "RIDE_MEMORY_GEOM", "RIDE_MEMORY_GEOM_KEYS_ONLY", "RIDE_MEMORY_READ_QUALITY", "RIDE_MEMORY_CLEAN_ANCHOR",
-        "RIDE_ANCHOR_GRACE_FRAMES", "RIDE_ANCHOR_HALFLIFE",
-        "RIDE_MEMORY_SLOT_ATTN", "RIDE_MEMORY_TALKING_HEADS",
-        "RIDE_MEMORY_GRU_GATE", "RIDE_MEMORY_GRU_GATE_MIN", "RIDE_URAD_COMP_HEAD", "RIDE_URAD_VIRTUAL_TOKENS",
-        "BACKBONE", "DILATION", "NUM_CLASSES", "DETR_NUM_QUERIES", "DETR_NUM_FEATURE_LEVELS",
-        "DETR_WITH_BOX_REFINE", "DETR_TWO_STAGE", "DETR_HIDDEN_DIM", "DETR_MASKS",
-        "DETR_POSITION_EMBEDDING", "DETR_NUM_HEADS", "DETR_ENC_LAYERS", "DETR_DEC_LAYERS",
-        "DETR_DIM_FEEDFORWARD", "DETR_DROPOUT", "DETR_DEC_N_POINTS", "DETR_ENC_N_POINTS",
+        "DETR_HIDDEN_DIM", "DETR_NUM_HEADS", "DETR_DIM_FEEDFORWARD", "DETR_DROPOUT",
+        "NUM_ID_DECODER_LAYERS", "TEMPORAL_LAYERS", "TEMPORAL_FFN_DIM",
+        "DECODER_NODE_HEADS", "DECODER_NODE_FFN_DIM", "DECODER_NODE_SELF_ATTN",
+        "PAIR_HISTORY_CROSS_ATTN", "USE_COARSE_LOGIT_SCALE",
+        "TOPK_DET", "TOPK_TRACK", "HISTORY_LENGTH", "DETR_NUM_QUERIES",
+        "USE_HISTORY", "USE_MOTION", "MOTION_DAMPING",
+        "RECURSIVE_QUERY", "L1_DECOUPLED_STATE", "CLEAN_RESIDUAL_GATE", "CLEAN_GATE_BOX",
+        "VELOCITY_EMA", "USE_ROI_REID", "USE_PAIR_REID",
+        "ROI_REID_FPN_DIM", "ROI_REID_RES_BLOCKS", "ROI_REID_PROJ_DIM",
+        "DET_NODE_SCORE", "MEMORY_GEOM", "MEMORY_GEOM_KEYS_ONLY",
+        "MEMORY_READ_QUALITY", "MEMORY_CLEAN_ANCHOR",
+        "ANCHOR_GRACE_FRAMES", "ANCHOR_HALFLIFE", "COMP_HEAD",
+        "BACKBONE", "DILATION", "NUM_CLASSES", "DETR_NUM_FEATURE_LEVELS",
+        "DETR_WITH_BOX_REFINE", "DETR_TWO_STAGE", "DETR_MASKS",
+        "DETR_POSITION_EMBEDDING", "DETR_ENC_LAYERS", "DETR_DEC_LAYERS",
+        "DETR_DEC_N_POINTS", "DETR_ENC_N_POINTS",
     )
     defaults = dict(
-        RIDE_TEMPORAL_FFN_DIM=0, RIDE_DECODER_NODE_HEADS=1, RIDE_DECODER_NODE_FFN_DIM=0,
-        RIDE_DECODER_NODE_SELF_ATTN=False, RIDE_PAIR_HISTORY_CROSS_ATTN=False,
-        RIDE_USE_HISTORY=True, RIDE_USE_MOTION=True,
-        RIDE_USE_MOTION_VARIANCE=True, RIDE_USE_MOTION_REFINEMENT=True, RIDE_MOTION_DAMPING="none",
-        RIDE_RECURSIVE_QUERY=True, RIDE_CLEAN_RESIDUAL_GATE=False, RIDE_L1_DECOUPLED_STATE=False,
-        RIDE_L1_TYPE="gru", RIDE_L1_EMA_ALPHA=0.7,
-        RIDE_VELOCITY_EMA=1.0, RIDE_USE_ROI_REID=False, RIDE_USE_REID_GATE_BIAS=False,
-        RIDE_ROI_RERANK=False, RIDE_ROI_REID_FPN_DIM=128, RIDE_ROI_REID_RES_BLOCKS=0, RIDE_ROI_REID_PROJ_DIM=0,
-        RIDE_DET_NODE_SCORE=True, RIDE_QUERY_SUPCON_PROJ=False, RIDE_QUERY_SUPCON_PROJ_MODE="mlp",
-        RIDE_MEMORY_GEOM=False, RIDE_MEMORY_GEOM_KEYS_ONLY=False, RIDE_MEMORY_READ_QUALITY=False,
-        RIDE_MEMORY_CLEAN_ANCHOR=False, RIDE_ANCHOR_GRACE_FRAMES=0.0, RIDE_ANCHOR_HALFLIFE=0.0,
-        RIDE_MEMORY_SLOT_ATTN=False,
-        RIDE_MEMORY_TALKING_HEADS=True, RIDE_MEMORY_GRU_GATE=False,
-        RIDE_MEMORY_GRU_GATE_MIN=0.3, RIDE_URAD_COMP_HEAD=False, RIDE_URAD_VIRTUAL_TOKENS=False,
+        DETR_HIDDEN_DIM=256, DETR_NUM_HEADS=8, DETR_DIM_FEEDFORWARD=1024, DETR_DROPOUT=0.0,
+        NUM_ID_DECODER_LAYERS=3, TEMPORAL_LAYERS=2,
+        DECODER_NODE_SELF_ATTN=True, PAIR_HISTORY_CROSS_ATTN=True, USE_COARSE_LOGIT_SCALE=True,
+        TOPK_DET=16, TOPK_TRACK=16,
+        USE_HISTORY=True, USE_MOTION=True, MOTION_DAMPING="adaptive",
+        RECURSIVE_QUERY=True, L1_DECOUPLED_STATE=True, CLEAN_RESIDUAL_GATE=True, CLEAN_GATE_BOX=True,
+        VELOCITY_EMA=0.6, USE_ROI_REID=True, USE_PAIR_REID=False,
+        ROI_REID_FPN_DIM=128, ROI_REID_RES_BLOCKS=0, ROI_REID_PROJ_DIM=0,
+        DET_NODE_SCORE=True, MEMORY_GEOM=True, MEMORY_GEOM_KEYS_ONLY=True,
+        MEMORY_READ_QUALITY=True, MEMORY_CLEAN_ANCHOR=True,
+        ANCHOR_GRACE_FRAMES=0.0, ANCHOR_HALFLIFE=0.0, COMP_HEAD=True,
     )
     from models.stratamot.detection_adapter import resolve_max_detections
     from models.stratamot.track_memory import resolve_history_length
 
     for key in keys:
-        if key == "RIDE_DECODER_HISTORY":
-            s_val = saved.get(key, saved.get("RIDE_USE_HISTORY", True))
-            c_val = current.get(key, current.get("RIDE_USE_HISTORY", True))
-        elif key == "RIDE_USE_PAIR_REID":
-            s_val = saved.get(key, saved.get("RIDE_USE_ROI_REID", False))
-            c_val = current.get(key, current.get("RIDE_USE_ROI_REID", False))
-        elif key == "RIDE_HISTORY_LENGTH":
+        if key == "HISTORY_LENGTH":
             s_val = resolve_history_length(saved, default=None)
             c_val = resolve_history_length(current, default=None)
-        elif key == "RIDE_MAX_DETECTIONS":
+        elif key == "DETR_NUM_QUERIES":
             s_val = resolve_max_detections(saved, default=None)
             c_val = resolve_max_detections(current, default=None)
+        elif key in ("TEMPORAL_FFN_DIM", "DECODER_NODE_FFN_DIM"):
+            s_val = saved.get(key, saved.get("DETR_DIM_FEEDFORWARD", 1024))
+            c_val = current.get(key, current.get("DETR_DIM_FEEDFORWARD", 1024))
+        elif key == "DECODER_NODE_HEADS":
+            s_val = saved.get(key, saved.get("DETR_NUM_HEADS", 8))
+            c_val = current.get(key, current.get("DETR_NUM_HEADS", 8))
+        elif key == "CLEAN_GATE_BOX":
+            s_val = bool(saved.get(key, True)) and bool(saved.get("CLEAN_RESIDUAL_GATE", True))
+            c_val = bool(current.get(key, True)) and bool(current.get("CLEAN_RESIDUAL_GATE", True))
         else:
             s_val = saved.get(key, defaults.get(key))
             c_val = current.get(key, defaults.get(key))
         if s_val != c_val:
-            raise ValueError(f"Checkpoint model configuration differs: {key}")
+            raise ValueError(f"Checkpoint model configuration differs: {key} ({s_val!r} vs {c_val!r})")
 
 
-def filter_unused_state_dict(model, state_dict):
-    """Drop disabled decoder-history keys if loading a checkpoint built with decoder history."""
-    filtered = dict(state_dict)
-    if not getattr(model, "use_decoder_history", True):
-        filtered = {k: v for k, v in filtered.items() if not (k.startswith("layers.") and ".temporal." in k)}
-    return filtered
-
-
-def load_ours_state_dict(model, state_dict, strict=True):
+def load_stratamot_state_dict(model, state_dict, strict=True):
     """Load a StrataMOT state_dict cleanly."""
-    return model.load_state_dict(filter_unused_state_dict(model, state_dict), strict=strict)
-
-
-load_stratamot_state_dict = load_ours_state_dict
+    clean = {k.replace("._orig_mod.", "."): v for k, v in state_dict.items()}
+    return model.load_state_dict(clean, strict=strict)
 
 
 def load_shared_state_dict(model, state_dict):
-    """Copy every tensor present in state_dict whose name and shape match model.state_dict().
-
-    Used by strict single-variable ablations (--init-shared-from) so all shared modules
-    start from bit-identical baseline weights while added or resized modules keep their
-    own fresh initialization.
-    """
+    """Copy every tensor present in state_dict whose name and shape match model.state_dict()."""
     target = model.state_dict()
     matched = {}
     skipped_shape = []
@@ -122,7 +104,7 @@ def load_config(path):
 
 def build_model(config, load_pretrain=False):
     from models.motip import build
-    from models.stratamot import OursTracker
+    from models.stratamot import StrataMOT
 
     detector_config = dict(config, ONLY_DETR=True)
     base, criterion = build(detector_config)
@@ -144,8 +126,6 @@ def build_model(config, load_pretrain=False):
                 index = 1 if index is None else int(index)
                 weights[key] = value[index:index + 1]
         base.detr.load_state_dict(weights, strict=True)
-    dim = int(config.get("RIDE_DIM", config["DETR_HIDDEN_DIM"]))
-    if dim != int(config["DETR_HIDDEN_DIM"]):
-        raise ValueError("RIDE_DIM must equal DETR_HIDDEN_DIM")
-    model = OursTracker(detector=base.detr, config=config, hidden_dim=dim)
+    dim = int(config.get("DETR_HIDDEN_DIM", config.get("FEATURE_DIM", 256)))
+    model = StrataMOT(detector=base.detr, config=config, hidden_dim=dim)
     return model, criterion

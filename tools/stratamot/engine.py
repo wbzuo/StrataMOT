@@ -9,14 +9,7 @@ from utils.nested_tensor import NestedTensor
 
 @contextmanager
 def _no_grad_autocast_safe(device_type):
-    """Run torch.no_grad() with BF16/FP16 weight caching, wiping cache on exit.
-
-    Under torch.amp.autocast(bf16/fp16, cache_enabled=True), calling a module inside
-    torch.no_grad() caches detached casted copies of Conv2d/Linear weights. Clearing
-    the cache on exit prevents subsequent grad-enabled calls from reading detached
-    weights while avoiding redundant FP32->BF16 weight recasts across repeated chunks
-    and context frames inside the no_grad scope.
-    """
+    """Run torch.no_grad() with BF16/FP16 weight caching, wiping cache on exit."""
     ac_enabled = torch.is_autocast_enabled(device_type)
     ac_ctx = (
         torch.amp.autocast(
@@ -39,7 +32,6 @@ METRIC_RATIOS = {
     "candidate_recall": ("candidate_recalled", "candidate_count"),
     "candidate_recall_8": ("candidate_recalled_8", "candidate_total"),
     "candidate_recall_16": ("candidate_recalled_16", "candidate_total"),
-    "relation_accuracy": ("relation_correct", "relation_count"),
     "correct_id_rank_before": ("rank_before_sum", "rank_count"),
     "correct_id_rank_after": ("rank_after_sum", "rank_count"),
     "high_confidence_error_recovery": ("recovery_count", "recovery_total"),
@@ -54,6 +46,10 @@ METRIC_RATIOS = {
     "reid_neg_sim": ("reid_neg_sim_sum", "reid_sim_count"),
     "query_supcon_pos_sim": ("query_supcon_pos_sim_sum", "query_supcon_sim_count"),
     "query_supcon_neg_sim": ("query_supcon_neg_sim_sum", "query_supcon_sim_count"),
+    "clean_gate_alpha_mean": ("clean_gate_alpha_sum", "clean_gate_alpha_count"),
+    "clean_gate_alpha_clean": ("clean_gate_alpha_clean_sum", "clean_gate_alpha_clean_count"),
+    "clean_gate_alpha_overlap": ("clean_gate_alpha_overlap_sum", "clean_gate_alpha_overlap_count"),
+    "motion_damp_gamma_mean": ("motion_damp_gamma_sum", "motion_damp_gamma_count"),
 }
 DERIVED_METRIC_KEYS = frozenset(METRIC_RATIOS) | {"sampling_probability"}
 
@@ -66,8 +62,8 @@ def finalize_metrics(metrics):
 
 
 def sampling_probability(config, epoch):
-    teacher = int(config.get("RIDE_TEACHER_EPOCHS", 0))
-    scheduled = int(config.get("RIDE_SCHEDULED_EPOCHS", 0))
+    teacher = int(config.get("TEACHER_EPOCHS", 0))
+    scheduled = int(config.get("SCHEDULED_EPOCHS", 0))
     if teacher < 0 or scheduled < 0:
         raise ValueError("Training stage lengths must be nonnegative")
     if epoch < teacher:
@@ -101,7 +97,6 @@ def _drop_observations(selected, memory, frame, probability, span):
     dropped = len(selected["indices"]) - len(keep)
     if not dropped:
         return selected, 0
-    # Known-size indices avoid a CUDA nonzero synchronization per boolean mask.
     keep = torch.tensor(keep, dtype=torch.long, device=selected["indices"].device)
     result = dict(selected)
     for key in ("indices", "features", "boxes", "scores"):
@@ -227,7 +222,7 @@ def _detr_call(detector, nested, return_backbone_feats=False, grad_chunk=0):
 
 def resolve_detr_context_chunk(config, num_frames=None, batch_size=1):
     """Derive no-grad DETR time-chunk matching official MOTIP (4 * DETR_NUM_CHECKPOINT_FRAMES images)."""
-    explicit = config.get("RIDE_CONTEXT_DETR_CHUNK")
+    explicit = config.get("DETR_CONTEXT_CHUNK")
     if explicit is not None:
         return max(1, int(explicit))
     ckpt_frames = int(config.get("DETR_NUM_CHECKPOINT_FRAMES", 5))
@@ -240,9 +235,9 @@ def resolve_detr_grad_chunk(config, total_grad_frames):
     """Derive grad DETR checkpoint chunk matching official MOTIP.
 
     Returns 0 (straight-through, no checkpoint) when total_grad_frames <= DETR_NUM_CHECKPOINT_FRAMES,
-    else DETR_NUM_CHECKPOINT_FRAMES. Explicit RIDE_DETR_GRAD_CHUNK overrides when provided.
+    else DETR_NUM_CHECKPOINT_FRAMES. Explicit DETR_GRAD_CHUNK overrides when provided.
     """
-    explicit = config.get("RIDE_DETR_GRAD_CHUNK")
+    explicit = config.get("DETR_GRAD_CHUNK")
     if explicit is not None:
         return max(0, int(explicit))
     ckpt_frames = int(config.get("DETR_NUM_CHECKPOINT_FRAMES", 5))
@@ -264,13 +259,13 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
     if start >= stop:
         return cached_raw, cached_matches
     det_chunk = resolve_detr_context_chunk(config, stop - start, batch_size=batch_size)
-    default_matcher = "official_aux" if bool(config.get("RIDE_MOTIP_PROTOCOL", False)) else "legacy"
-    matcher_source = str(config.get("RIDE_MATCHER_SOURCE", default_matcher)).strip().lower()
+    default_matcher = "official_aux" if bool(config.get("MOTIP_PROTOCOL", True)) else "legacy"
+    matcher_source = str(config.get("MATCHER_SOURCE", default_matcher)).strip().lower()
     keep_backbone_feats = (bool(getattr(model, "use_roi_reid", False))
                            if need_backbone_feats is None else bool(need_backbone_feats))
     extract_reid_gallery = (reid_gallery_out is not None and bool(getattr(model, "use_roi_reid", False)))
     need_detr_feats = keep_backbone_feats or extract_reid_gallery
-    reid_clean_iou_max = float(config.get("RIDE_ROI_REID_CLEAN_IOU_MAX", 0.30))
+    reid_clean_iou_max = float(config.get("ROI_REID_CLEAN_IOU_MAX", 0.30))
     padded_hw = tuple(images.tensors.shape[-2:])
     with _no_grad_autocast_safe(images.tensors.device.type):
         for c_start in range(start, stop, det_chunk):
@@ -427,7 +422,7 @@ def _batched_model_forward(model, stream_inputs, *, return_full=True):
 
 def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                  memories=None, start=0, stop=None, run_diagnostics=True):
-    """Compute one gradient window; caller backprops it before the next window."""
+    """Compute one Stage-B closed-loop gradient window; caller backprops it before the next window."""
     from models.stratamot.appearance import gate_foreground_bce_loss, pairwise_box_iou
     from models.stratamot.assignment import teacher_assignment
     from models.stratamot.detection_adapter import DetectionAdapter
@@ -443,7 +438,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
 
     images, annotations, metas = batch["images"], batch["annotations"], batch["metas"]
     batch_size, length = images.tensors.shape[:2]
-    context = int(config.get("RIDE_CONTEXT_FRAMES", 0))
+    context = int(config.get("CONTEXT_FRAMES", 0))
     stop = length if stop is None else stop
     if not 0 <= context < length or not 0 <= start < stop <= length:
         raise ValueError("A chronological clip needs context >=0, at least one loss frame and a valid window")
@@ -458,17 +453,18 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     if not memories:
         if start != 0 and start != context:
             raise ValueError("A new stream must start at the first context frame or supervised boundary")
+        dim = int(config.get("DETR_HIDDEN_DIM", config.get("FEATURE_DIM", 256)))
         memories.extend(TrackMemory(
-            int(config.get("RIDE_DIM", 256)),
+            dim,
             resolve_history_length(config),
             active_max_age(config),
-            anchor_grace_frames=float(config.get("RIDE_ANCHOR_GRACE_FRAMES", 0.0)),
-            anchor_halflife=float(config.get("RIDE_ANCHOR_HALFLIFE", 0.0)),
+            anchor_grace_frames=float(config.get("ANCHOR_GRACE_FRAMES", 0.0)),
+            anchor_halflife=float(config.get("ANCHOR_HALFLIFE", 0.0)),
         ) for _ in range(batch_size))
     if len(memories) != batch_size:
         raise ValueError("One independent memory is required for each batch stream")
 
-    birth_drop_prob = float(config.get("RIDE_BIRTH_DROP_TRACK_PROB", 0.0))
+    birth_drop_prob = float(config.get("BIRTH_DROP_TRACK_PROB", 0.0))
     if start == context and birth_drop_prob > 0.0:
         for memory in memories:
             if memory.records:
@@ -476,28 +472,24 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
 
     adapter = DetectionAdapter(config=config)
     min_birth_score = float(config.get("NEWBORN_THRESH", 0.6))
-    velocity_ema = float(config.get("RIDE_VELOCITY_EMA", 1.0))
-    velocity_jump_gate = bool(config.get("RIDE_VELOCITY_JUMP_GATE", False))
-    batch_history = bool(config.get("RIDE_BATCH_HISTORY", False))
+    velocity_ema = float(config.get("VELOCITY_EMA", 0.6))
+    velocity_jump_gate = bool(config.get("VELOCITY_JUMP_GATE", False))
+    batch_history = bool(config.get("BATCH_HISTORY", False))
     updater = TrackUpdater(min_birth_score=min_birth_score, velocity_ema=velocity_ema,
-                           strict_birth=bool(config.get("RIDE_MOTIP_PROTOCOL", False)),
+                           strict_birth=bool(config.get("MOTIP_PROTOCOL", True)),
                            protocol=resolve_assignment_protocol(config),
                            id_thresh=float(config.get("ID_THRESH", 0.2)),
                            velocity_jump_gate=velocity_jump_gate)
     teacher_updater = TrackUpdater(min_birth_score=0.0, velocity_ema=velocity_ema,
-                                   velocity_jump_gate=velocity_jump_gate)
+                                   strict_birth=False, velocity_jump_gate=velocity_jump_gate)
 
     probability = sampling_probability(config, epoch)
-    dropout = float(config.get("RIDE_OBSERVATION_DROPOUT", 0.0))
-    span = int(config.get("RIDE_OCCLUSION_SPAN", 4))
-    unroll = int(config.get("RIDE_TBPTT_STEPS", 4))
+    dropout = float(config.get("OBSERVATION_DROPOUT", 0.0))
+    span = int(config.get("OCCLUSION_SPAN", 4))
+    unroll = int(config.get("TBPTT_STEPS", 4))
     use_roi_reid = bool(getattr(model, "use_roi_reid", False))
-    reid_use_ctx = use_roi_reid and bool(config.get("RIDE_ROI_REID_USE_CONTEXT", False))
-    need_context_reid = use_roi_reid and (
-        bool(getattr(model, "use_pair_reid", False))
-        or bool(getattr(model, "use_reid_gate_bias", False))
-        or bool(getattr(model, "use_roi_rerank", False))
-    )
+    reid_use_ctx = use_roi_reid and bool(config.get("ROI_REID_USE_CONTEXT", True))
+    need_context_reid = use_roi_reid and bool(getattr(model, "use_pair_reid", False))
     padded_hw = tuple(images.tensors.shape[-2:])
     if unroll < 1 or span < 1:
         raise ValueError("TBPTT and occlusion span must be positive")
@@ -511,15 +503,16 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     reid_clean_embs = [[] for _ in range(batch_size)]
     reid_clean_ids = [[] for _ in range(batch_size)]
     fg_bce_losses = []
-    fg_bce_w = float(config.get("RIDE_ROI_REID_FG_BCE_WEIGHT", 0.1))
-    reid_clean_iou_max = float(config.get("RIDE_ROI_REID_CLEAN_IOU_MAX", 0.30))
-    reid_clean_score_min = float(config.get("RIDE_ROI_REID_CLEAN_SCORE_MIN", 0.50))
+    fg_bce_w = float(config.get("ROI_REID_FG_BCE_WEIGHT", 0.1))
+    reid_clean_iou_max = float(config.get("ROI_REID_CLEAN_IOU_MAX", 0.30))
+    reid_clean_score_min = float(config.get("ROI_REID_CLEAN_SCORE_MIN", 0.50))
 
     precomputed = batch.get("_cached_detr")
     context_stop = min(stop, context)
     sup_start = max(start, context)
     cached_context_raw, cached_context_matches = {}, {}
     cached_sup_raw, cached_sup_matches = {}, {}
+    sup_grad_t_set = set()
 
     if precomputed is not None:
         pre_raw, pre_matches = precomputed
@@ -530,6 +523,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
             else:
                 cached_sup_raw[t_idx] = pre_raw.pop(t_idx)
                 cached_sup_matches[t_idx] = pre_matches.pop(t_idx)
+                sup_grad_t_set.add(t_idx)
     else:
         if start < context_stop:
             reid_gallery_out = None
@@ -556,17 +550,20 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 grad_offsets = sorted(random.sample(range(sup_len), k)) if k < sup_len else list(range(sup_len))
                 grad_set = set(grad_offsets)
                 nograd_offsets = [off for off in range(sup_len) if off not in grad_set]
+            sup_grad_t_set = {sup_start + off for off in grad_offsets}
+            if not sup_grad_t_set:
+                # Frozen DETR mode: train appearance head on all supervised window frames.
+                sup_grad_t_set = set(range(sup_start, stop))
 
-            default_matcher = "official_aux" if bool(config.get("RIDE_MOTIP_PROTOCOL", False)) else "legacy"
-            matcher_source = str(config.get("RIDE_MATCHER_SOURCE", default_matcher)).strip().lower()
-            full_clip_norm = bool(config.get(
-                "RIDE_DETR_FULL_CLIP_NORM", bool(config.get("RIDE_MOTIP_PROTOCOL", False))
-            ))
+            default_matcher = "official_aux" if bool(config.get("MOTIP_PROTOCOL", True)) else "legacy"
+            matcher_source = str(config.get("MATCHER_SOURCE", default_matcher)).strip().lower()
+            full_clip_norm = bool(config.get("DETR_FULL_CLIP_NORM", bool(config.get("MOTIP_PROTOCOL", True))))
 
             # Match official MOTIP order: run no_grad frames first, then grad frames.
             if nograd_offsets:
                 ng_t_all = [sup_start + off for off in nograd_offsets]
                 ng_chunk = resolve_detr_context_chunk(config, len(ng_t_all), batch_size=batch_size)
+                need_ng_bb = use_roi_reid and (need_context_reid or reid_use_ctx or bool(ng_t_all and ng_t_all[0] in sup_grad_t_set))
                 with _no_grad_autocast_safe(images.tensors.device.type):
                     for c0 in range(0, len(ng_t_all), ng_chunk):
                         ng_t = ng_t_all[c0:c0 + ng_chunk]
@@ -575,7 +572,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                         ng_masks = images.mask[:, ng_t].reshape(batch_size * ng_len, *images.mask.shape[2:])
                         ng_imgs = ng_imgs.masked_fill(ng_masks[:, None], 0)
                         ng_raw = _detr_call(model.detector, NestedTensor(ng_imgs.contiguous(), ng_masks.contiguous()),
-                                            return_backbone_feats=use_roi_reid)
+                                            return_backbone_feats=need_ng_bb)
                         ng_targets = [
                             {"boxes": annotations[b][t_idx]["bbox"].to(ng_imgs.device),
                              "labels": annotations[b][t_idx]["category"].to(ng_imgs.device)}
@@ -643,10 +640,11 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     cached_sup_matches[t_idx] = [g_matches[b * g_len + idx_in_g] for b in range(batch_size)]
                 del g_raw, g_imgs, g_masks, g_matches
 
-    q_supcon_w = float(config.get("RIDE_QUERY_SUPCON_WEIGHT", 0.0))
-    q_supcon_use_ctx = bool(config.get("RIDE_QUERY_SUPCON_USE_CONTEXT", False))
-    q_supcon_grad_only = bool(config.get("RIDE_QUERY_SUPCON_GRAD_ANCHORS_ONLY", False))
-    q_supcon_clean_iou = float(config.get("RIDE_QUERY_SUPCON_CLEAN_IOU_MAX", 0.0))
+    # Orth-QSC: default grad_anchors_only=True so Stage B matches Stage A (no 2x dilution from no_grad frames).
+    q_supcon_w = float(config.get("QUERY_SUPCON_WEIGHT", 0.2))
+    q_supcon_use_ctx = bool(config.get("QUERY_SUPCON_USE_CONTEXT", True))
+    q_supcon_grad_only = bool(config.get("QUERY_SUPCON_GRAD_ANCHORS_ONLY", True))
+    q_supcon_clean_iou = float(config.get("QUERY_SUPCON_CLEAN_IOU_MAX", 0.30))
 
     def _gather_qsc(raw_dict, matches_dict, t_range, b_idx, detach=False):
         embs_l, ids_l = [], []
@@ -692,10 +690,9 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 pool[1].extend(c_ids)
 
     if q_supcon_w > 0.0 and cached_sup_raw:
-        # In precomputed (frozen) mode or when grad_offsets is non-empty, compute QSC over the current sup window.
         sup_has_grad = any(cached_sup_raw[t_idx]["outputs"].requires_grad for t_idx in cached_sup_raw)
         if sup_has_grad:
-            q_temp = float(config.get("RIDE_QUERY_SUPCON_TEMP", 0.07))
+            q_temp = float(config.get("QUERY_SUPCON_TEMP", 0.07))
             q_loss_sum, q_pos_sum, q_neg_sum, q_valid_b = total * 0.0, 0.0, 0.0, 0
             q_anchor_total = 0
             q_sup_len = max(1, stop - sup_start)
@@ -705,9 +702,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                              if t_idx in cached_sup_raw and not cached_sup_raw[t_idx]["outputs"].requires_grad]
             for b in range(batch_size):
                 anchor_range = grad_t_list if q_supcon_grad_only else range(sup_start, stop)
-                q_embs, q_ids = _gather_qsc(
-                    cached_sup_raw, cached_sup_matches, anchor_range, b, detach=False
-                )
+                q_embs, q_ids = _gather_qsc(cached_sup_raw, cached_sup_matches, anchor_range, b, detach=False)
                 ng_embs, ng_ids = (
                     _gather_qsc(cached_sup_raw, cached_sup_matches, nograd_t_list, b, detach=True)
                     if (q_supcon_grad_only and nograd_t_list) else ([], [])
@@ -716,11 +711,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     q_embs_cat = torch.cat(q_embs, dim=0)
                     a_id = torch.cat(q_ids, dim=0)
                     project_fn = getattr(model, "project_qsc", None)
-                    qsc_proj = getattr(model, "qsc_proj", None)
-                    if project_fn is not None:
-                        a_emb = project_fn(q_embs_cat)
-                    else:
-                        a_emb = qsc_proj(q_embs_cat) if qsc_proj is not None else q_embs_cat
+                    a_emb = project_fn(q_embs_cat) if project_fn is not None else q_embs_cat
                     g_parts_e, g_parts_id = [], []
                     if q_supcon_use_ctx:
                         pool = getattr(memories[b], "_qsc_pool", None)
@@ -733,9 +724,9 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     g_emb = g_id = None
                     if g_parts_e:
                         g_raw = torch.cat(g_parts_e, dim=0)
-                        if project_fn is not None or qsc_proj is not None:
+                        if project_fn is not None:
                             with _no_grad_autocast_safe(g_raw.device.type):
-                                g_emb = project_fn(g_raw) if project_fn is not None else qsc_proj(g_raw)
+                                g_emb = project_fn(g_raw)
                         else:
                             g_emb = g_raw
                         g_id = torch.cat(g_parts_id, dim=0)
@@ -768,13 +759,10 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 metrics["query_supcon_sim_count"] = metrics.get("query_supcon_sim_count", 0.0) + float(q_valid_b)
                 metrics["query_supcon_anchors"] = metrics.get("query_supcon_anchors", 0.0) + float(q_anchor_total)
 
-    # Only predicted context rows are independent of GT injection and carry no gradients.
     context_detections = {}
-    if cached_context_raw and probability == 1.0 and config.get("RIDE_BATCH_CONTEXT", False):
+    if cached_context_raw and probability == 1.0 and config.get("BATCH_CONTEXT", False):
         context_detections = adapter.select_context(cached_context_raw)
-    # Larger GEMMs can change floating point rounding. Keep this separately switchable.
-    batch_gru = (batch_size > 1 and config.get("RIDE_BATCH_GRU", False)
-                 and getattr(model, "l1_type", None) == "gru" and model.recursive_query)
+    batch_gru = (batch_size > 1 and config.get("BATCH_GRU", False) and model.recursive_query)
     context_edge_max = []
     segments = []
     if start < context_stop:
@@ -793,6 +781,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                 frame_key = "supervised_frames" if supervised else "context_frames"
                 metrics[frame_key] = metrics.get(frame_key, 0) + batch_size
 
+                is_reid_anchor_t = supervised and (t in sup_grad_t_set)
                 stream_ctx = []
                 for b, memory in enumerate(memories):
                     predicted = random.random() < probability
@@ -822,16 +811,23 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                         max((len(r.features) for r in memory.records), default=0),
                     )
                     det_reid = None
-                    if use_roi_reid and (supervised or need_context_reid):
+                    need_frame_reid = use_roi_reid and (is_reid_anchor_t or need_context_reid or (supervised and reid_use_ctx))
+                    if need_frame_reid and raw.get("backbone_c3") is not None:
                         vhw = raw.get("valid_hw")
                         phw = raw.get("padded_hw", padded_hw)
                         if vhw is None:
                             vhw = (int((~images.mask[b, t, :, 0]).sum().item()),
                                    int((~images.mask[b, t, 0, :]).sum().item()))
-                        need_gate = supervised and fg_bce_w > 0.0
-                        extracted = model.extract_roi_reid(
-                            raw, selected["boxes"], vhw, phw, batch_index=b, return_gate=need_gate
-                        )
+                        need_gate = is_reid_anchor_t and fg_bce_w > 0.0
+                        if is_reid_anchor_t:
+                            extracted = model.extract_roi_reid(
+                                raw, selected["boxes"], vhw, phw, batch_index=b, return_gate=need_gate
+                            )
+                        else:
+                            with _no_grad_autocast_safe(frame_device.type):
+                                extracted = model.extract_roi_reid(
+                                    raw, selected["boxes"], vhw, phw, batch_index=b, return_gate=False
+                                )
                         if need_gate:
                             det_reid, gate_2d = extracted
                             if gate_2d is not None:
@@ -843,8 +839,6 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                         else:
                             det_reid = extracted
                         if supervised and det_reid is not None and len(det_reid) > 0:
-                            reid_sup_embs[b].append(det_reid)
-                            reid_sup_ids[b].append(identities)
                             s_boxes = selected["boxes"].detach().float()
                             if len(s_boxes) >= 2:
                                 iou_m = pairwise_box_iou(s_boxes)
@@ -853,9 +847,20 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                             else:
                                 max_iou_r = s_boxes.new_zeros((len(s_boxes),))
                             c_mask = (identities >= 0) & (max_iou_r < reid_clean_iou_max) & (selected["scores"].detach() >= reid_clean_score_min)
-                            if c_mask.any():
-                                reid_clean_embs[b].append(det_reid[c_mask])
-                                reid_clean_ids[b].append(identities[c_mask])
+                            if is_reid_anchor_t:
+                                reid_sup_embs[b].append(det_reid)
+                                reid_sup_ids[b].append(identities)
+                                if c_mask.any():
+                                    reid_clean_embs[b].append(det_reid[c_mask])
+                                    reid_clean_ids[b].append(identities[c_mask])
+                            elif reid_use_ctx and c_mask.any():
+                                # Non-grad frames go to the detached gallery (exact Stage-A parity).
+                                r_pool = getattr(memories[b], "_reid_pool", None)
+                                if r_pool is None:
+                                    r_pool = ([], [])
+                                    memories[b]._reid_pool = r_pool
+                                r_pool[0].append(det_reid[c_mask].detach())
+                                r_pool[1].append(identities[c_mask].detach())
                     forced = None if predicted else ((identities[:, None] == track_gt[None]) & (identities[:, None] >= 0)).nonzero()
                     stream_ctx.append({
                         "b": b, "memory": memory, "predicted": predicted, "query_indices": query_indices,
@@ -864,7 +869,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                         "features": selected["features"], "boxes": selected["boxes"], "scores": selected["scores"],
                     })
 
-                if batch_size > 1 and bool(config.get("RIDE_BATCH_STREAMS", True)):
+                if batch_size > 1 and bool(config.get("BATCH_STREAMS", True)):
                     if supervised:
                         outs = _batched_model_forward(model, stream_ctx, return_full=True)
                     else:
@@ -918,10 +923,6 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                                 v = value.detach().float().reshape(())
                                 scale = denominator * batch_size if key.startswith("loss_") else 1.0
                                 gpu_metrics[key] = gpu_metrics[key] + v / scale if key in gpu_metrics else v / scale
-                        rel_corr = (record["relation_accuracy"].detach().float() * record["relation_count"].detach().float()).reshape(())
-                        gpu_metrics["relation_correct"] = (
-                            gpu_metrics["relation_correct"] + rel_corr if "relation_correct" in gpu_metrics else rel_corr
-                        )
 
                     if predicted:
                         assignment = (next(assignments) if assignments is not None
@@ -929,15 +930,15 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     else:
                         assignment = teacher_assignment(identities, track_gt)
                     features, boxes, switched = selected["features"], selected["boxes"], 0
-                    ov_prob = float(config.get("RIDE_OVERLAP_SWITCH_PROB", 0.0))
-                    ov_in_sup = bool(config.get("RIDE_OVERLAP_SWITCH_IN_SUP", False))
+                    ov_prob = float(config.get("OVERLAP_SWITCH_PROB", 0.0))
+                    ov_in_sup = bool(config.get("OVERLAP_SWITCH_IN_SUP", False))
                     allow_ov = ((not supervised) and (context - 2 <= t < context)) or (
                         ov_in_sup and supervised and (t == sup_start) and (stop - sup_start >= 2)
                     )
                     if ov_prob > 0.0 and allow_ov:
                         features, boxes, det_reid, switched = _switch_overlap_observations(
                             features, boxes, assignment, ov_prob,
-                            min_iou=float(config.get("RIDE_OVERLAP_SWITCH_IOU", 0.4)), det_reid=det_reid,
+                            min_iou=float(config.get("OVERLAP_SWITCH_IOU", 0.4)), det_reid=det_reid,
                         )
                     metrics["augmentation_switch_count"] = metrics.get("augmentation_switch_count", 0.0) + switched
                     writeback = updater if predicted else teacher_updater
@@ -945,7 +946,6 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                               assignment=assignment, det_gt_ids=identities, det_reid=det_reid,
                               pending_queries=pending_queries, batch_history=batch_history)
                 TrackUpdater.flush_queries(model, pending_queries)
-                # Context runs under no_grad, so only detach on entry if pre-populated records carry grads.
                 boundary = (t == start) if not supervised else (
                     (t - context + 1) % unroll == 0 or t == stop - 1
                 )
@@ -962,10 +962,10 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
         for key, value in zip(gpu_metrics, torch.stack(tuple(gpu_metrics.values())).tolist()):
             metrics[key] = metrics.get(key, 0.0) + value
 
-    reid_w = float(config.get("RIDE_ROI_REID_LOSS_WEIGHT", 0.0))
+    reid_w = float(config.get("ROI_REID_LOSS_WEIGHT", 0.2))
     sup_frac = float(max(0, stop - max(start, context))) / float(denominator)
     if use_roi_reid and reid_w > 0.0:
-        temp = float(config.get("RIDE_ROI_REID_TEMP", 0.07))
+        temp = float(config.get("ROI_REID_TEMP", 0.07))
         reid_loss_sum, pos_sum, neg_sum, valid_b = total * 0.0, 0.0, 0.0, 0
         for b in range(batch_size):
             lb, pos_m, neg_m, cnt = None, 0.0, 0.0, 0
@@ -1009,7 +1009,6 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
             reid_term = (reid_loss_sum / float(valid_b)) * sup_frac
             total = total + reid_w * reid_term
             metrics["loss_reid"] = metrics.get("loss_reid", 0.0) + float(reid_term.detach())
-            # Track numerator + denominator via METRIC_RATIOS so multi-window & DDP reduction stays in [-1, 1]
             metrics["reid_pos_sim_sum"] = metrics.get("reid_pos_sim_sum", 0.0) + pos_sum
             metrics["reid_neg_sim_sum"] = metrics.get("reid_neg_sim_sum", 0.0) + neg_sum
             metrics["reid_sim_count"] = metrics.get("reid_sim_count", 0.0) + float(valid_b)

@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""Measure per-loss gradient norms and pairwise cosine similarities on shared detector weights.
-
-Answers directly whether weighted auxiliary objectives (Orth-QSC, RoI-ReID) dominate or
-conflict with detection supervision on the exact same real training clips, without mutating
-any loss weights or model parameters.
-
-Example:
-    PYTHONPATH=. python tools/stratamot/grad_probe.py \
-        --config-path configs/stratamot/experiments/p0_dt_e1_3ep.yaml \
-        --checkpoint ./outputs/stratamot/p0_dt_e1_3ep/epoch_2_checkpoint.pth \
-        --num-batches 8 --device cuda:0
-"""
+"""Measure per-loss gradient norms and pairwise cosine similarities on shared detector weights."""
 from __future__ import annotations
 
 import argparse
@@ -34,8 +23,8 @@ from torch.utils.data import DataLoader
 from data import build_dataset
 from data.naive_sampler import NaiveSampler
 from data.util import collate_fn
-from tools.stratamot.build import build_model, load_config, load_ours_state_dict
-from tools.stratamot.criterion import RIDECriterion
+from tools.stratamot.build import build_model, load_config, load_stratamot_state_dict
+from tools.stratamot.criterion import StrataMOTCriterion
 from tools.stratamot.parallel_engine import compute_clip_parallel
 
 
@@ -62,51 +51,25 @@ def _cosine(a, b):
 
 def probe_batch_gradients(model, batch, detector_criterion, criterion, config, *, seed=42):
     """Run controlled identical-RNG single-term forward passes to isolate each loss's gradient on DETR."""
+    del criterion
     detr_params = [p for p in model.detector.parameters() if p.requires_grad]
+    zero_track = dict(
+        ID_LOSS_WEIGHT=0.0,
+        COL_ASSOC_LOSS_WEIGHT=0.0,
+        COARSE_LOSS_WEIGHT=0.0,
+        UNMATCHED_LOSS_WEIGHT=0.0,
+        BIRTH_LOSS_WEIGHT=0.0,
+        MISS_LOSS_WEIGHT=0.0,
+        MOTION_LOSS_WEIGHT=0.0,
+    )
     terms = {
-        "det": dict(
-            config,
-            DETR_LOSS_WEIGHT=1.0,
-            RIDE_QUERY_SUPCON_WEIGHT=0.0,
-            RIDE_ROI_REID_LOSS_WEIGHT=0.0,
-            RIDE_ROI_REID_FG_BCE_WEIGHT=0.0,
-            RIDE_ASSOC_LOSS_WEIGHT=0.0,
-            RIDE_COARSE_LOSS_WEIGHT=0.0,
-            RIDE_UNMATCHED_LOSS_WEIGHT=0.0,
-            RIDE_BIRTH_LOSS_WEIGHT=0.0,
-            RIDE_MISS_LOSS_WEIGHT=0.0,
-            RIDE_MOTION_LOSS_WEIGHT=0.0,
-        ),
-        "qsc": dict(
-            config,
-            DETR_LOSS_WEIGHT=0.0,
-            RIDE_ROI_REID_LOSS_WEIGHT=0.0,
-            RIDE_ROI_REID_FG_BCE_WEIGHT=0.0,
-            RIDE_ASSOC_LOSS_WEIGHT=0.0,
-            RIDE_COARSE_LOSS_WEIGHT=0.0,
-            RIDE_UNMATCHED_LOSS_WEIGHT=0.0,
-            RIDE_BIRTH_LOSS_WEIGHT=0.0,
-            RIDE_MISS_LOSS_WEIGHT=0.0,
-            RIDE_MOTION_LOSS_WEIGHT=0.0,
-        ),
-        "reid": dict(
-            config,
-            DETR_LOSS_WEIGHT=0.0,
-            RIDE_QUERY_SUPCON_WEIGHT=0.0,
-            RIDE_ASSOC_LOSS_WEIGHT=0.0,
-            RIDE_COARSE_LOSS_WEIGHT=0.0,
-            RIDE_UNMATCHED_LOSS_WEIGHT=0.0,
-            RIDE_BIRTH_LOSS_WEIGHT=0.0,
-            RIDE_MISS_LOSS_WEIGHT=0.0,
-            RIDE_MOTION_LOSS_WEIGHT=0.0,
-        ),
-        "track": dict(
-            config,
-            DETR_LOSS_WEIGHT=0.0,
-            RIDE_QUERY_SUPCON_WEIGHT=0.0,
-            RIDE_ROI_REID_LOSS_WEIGHT=0.0,
-            RIDE_ROI_REID_FG_BCE_WEIGHT=0.0,
-        ),
+        "det": dict(config, DETR_LOSS_WEIGHT=1.0, QUERY_SUPCON_WEIGHT=0.0,
+                    ROI_REID_LOSS_WEIGHT=0.0, ROI_REID_FG_BCE_WEIGHT=0.0, **zero_track),
+        "qsc": dict(config, DETR_LOSS_WEIGHT=0.0,
+                    ROI_REID_LOSS_WEIGHT=0.0, ROI_REID_FG_BCE_WEIGHT=0.0, **zero_track),
+        "reid": dict(config, DETR_LOSS_WEIGHT=0.0, QUERY_SUPCON_WEIGHT=0.0, **zero_track),
+        "track": dict(config, DETR_LOSS_WEIGHT=0.0, QUERY_SUPCON_WEIGHT=0.0,
+                      ROI_REID_LOSS_WEIGHT=0.0, ROI_REID_FG_BCE_WEIGHT=0.0),
     }
     vecs = {}
     losses = {}
@@ -116,7 +79,7 @@ def probe_batch_gradients(model, batch, detector_criterion, criterion, config, *
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
-        crit_t = RIDECriterion(cfg_term)
+        crit_t = StrataMOTCriterion(cfg_term)
         model.zero_grad(set_to_none=True)
         loss, _ = compute_clip_parallel(
             model, batch, detector_criterion, crit_t, cfg_term, epoch=0, run_diagnostics=False
@@ -152,15 +115,16 @@ def main():
     model, det_crit = build_model(cfg, load_pretrain=(args.checkpoint is None))
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        load_ours_state_dict(model, ckpt.get("model", ckpt), strict=True)
+        load_stratamot_state_dict(model, ckpt.get("model", ckpt), strict=True)
     model.to(device).train()
     det_crit.to(device)
-    crit = RIDECriterion(cfg)
+    crit = StrataMOTCriterion(cfg)
 
     ds = build_dataset(cfg)
+    default_sampler_seed = 1025 if bool(cfg.get("MOTIP_PROTOCOL", True)) else int(cfg.get("SEED", 42))
     sampler = NaiveSampler(
         ds, cfg["SAMPLE_STEPS"], cfg["SAMPLE_LENGTHS"], cfg["SAMPLE_INTERVALS"],
-        cfg.get("LENGTH_PER_ITERATION"), seed=int(cfg.get("RIDE_SAMPLER_SEED", 1025)),
+        cfg.get("LENGTH_PER_ITERATION"), seed=int(cfg.get("SAMPLER_SEED", default_sampler_seed)),
     )
     sampler.prepare_for_epoch(0)
     loader = DataLoader(ds, batch_size=int(cfg.get("BATCH_SIZE", 1)), sampler=sampler,

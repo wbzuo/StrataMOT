@@ -7,12 +7,15 @@ Checks:
   3. Model invariants (AST check: zero BatchNorm and zero external ReID imports in models/stratamot/).
   4. Config hygiene (valid YAML, relative ./outputs/ OUTPUTS_DIR, never INFERENCE_SPLIT: test when EPOCHS > 0,
      existing SUPER_CONFIG_PATH, frozen P0 spatial/aux zeros on all StrataMOT configs).
-  5. Runtime compatibility guards (TrackEval uses sys.executable; transforms support make_params).
+  5. Zero legacy RIDE_* / RIDECriterion / eval_dual_memory references across StrataMOT code, configs & tests.
+  6. Official MOTIP core untouched (models/deformable_detr/, models/motip/, train.py vs base commit).
+  7. Valid sibling script references in tools/stratamot/ + runtime compatibility guards.
 """
 from __future__ import annotations
 
 import ast
 from pathlib import Path
+import re
 import subprocess
 import sys
 import yaml
@@ -31,6 +34,10 @@ ALLOWED_ROOT_FILES = {
 FORBIDDEN_ARTIFACT_EXTS = {".pth", ".pt", ".ckpt", ".onnx", ".log", ".zip", ".tar", ".gz", ".jsonl"}
 FORBIDDEN_REID_MODULES = {"fastreid", "torchreid", "osnet", "timm", "deep_sort", "strongsort"}
 FORBIDDEN_BN_NAMES = {"BatchNorm1d", "BatchNorm2d", "BatchNorm3d", "SyncBatchNorm", "batch_norm"}
+LEGACY_TOKEN_RE = re.compile(r"\b(RIDE_[A-Z0-9_]+|RIDECriterion|eval_dual_memory|load_ours_state_dict)\b")
+SIBLING_SCRIPT_RE = re.compile(r'Path\(__file__\)\.resolve\(\)\.parent\s*/\s*["\']([^"\']+\.py)["\']')
+OFFICIAL_UNTOUCHED_PATHS = ("models/deformable_detr", "models/motip", "train.py")
+OFFICIAL_BASE_COMMIT = "5130c72"
 MAX_TRACKED_FILE_BYTES = 1_048_576  # 1 MiB
 
 
@@ -130,17 +137,74 @@ def check_config_hygiene(root: Path) -> list[str]:
         split = str(merged.get("INFERENCE_SPLIT", "")).strip().lower()
         if isinstance(epochs, (int, float)) and epochs > 0 and split == "test":
             errors.append(f"[config_hygiene] {rel}: Training config (EPOCHS={epochs}) must not set INFERENCE_SPLIT: test.")
-        # Enforce frozen P0 zeros on all StrataMOT configs (excluding official MOTIP E0 baselines).
-        if merged.get("RIDE_DORMANT_ENABLED"):
+        if merged.get("DORMANT_ENABLED"):
             for k, expected in (
-                ("RIDE_DORMANT_AUX_WEIGHT", 0.0),
-                ("RIDE_DORMANT_SPATIAL_VEL", 0.0),
-                ("RIDE_DORMANT_SPATIAL_PENALTY", 0.0),
-                ("RIDE_DORMANT_RESTORE_ANCHOR", False),
-                ("RIDE_DORMANT_RESTORE_QUERY_ALPHA", 0.0),
+                ("DORMANT_AUX_WEIGHT", 0.0),
+                ("DORMANT_SPATIAL_VEL", 0.0),
+                ("DORMANT_SPATIAL_PENALTY", 0.0),
+                ("DORMANT_RESTORE_ANCHOR", False),
+                ("DORMANT_RESTORE_QUERY_ALPHA", 0.0),
             ):
                 if merged.get(k) != expected:
                     errors.append(f"[frozen_p0] {rel}: {k}={merged.get(k)!r}, expected {expected!r}.")
+    return errors
+
+
+def check_no_legacy_ride_tokens(root: Path) -> list[str]:
+    errors = []
+    scan_dirs = (
+        root / "models" / "stratamot",
+        root / "tools" / "stratamot",
+        root / "configs" / "stratamot",
+        root / "tests" / "stratamot",
+    )
+    for d in scan_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.suffix not in (".py", ".yaml", ".yml"):
+                continue
+            rel = p.relative_to(root)
+            for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                m = LEGACY_TOKEN_RE.search(line)
+                if m:
+                    errors.append(f"[no_legacy_ride] Forbidden legacy token '{m.group(1)}' in {rel}:{lineno}")
+    return errors
+
+
+def check_official_motip_untouched(root: Path) -> list[str]:
+    errors = []
+    try:
+        has_base = subprocess.run(
+            ["git", "cat-file", "-e", f"{OFFICIAL_BASE_COMMIT}^{{commit}}"],
+            cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if not has_base:
+            return errors
+        diff = subprocess.check_output(
+            ["git", "diff", "--name-only", OFFICIAL_BASE_COMMIT, "--", *OFFICIAL_UNTOUCHED_PATHS],
+            cwd=root, text=True,
+        ).strip()
+    except Exception:
+        return errors
+    if diff:
+        for rel in diff.splitlines():
+            errors.append(f"[official_motip_untouched] Official MOTIP core file modified vs {OFFICIAL_BASE_COMMIT}: '{rel}'")
+    return errors
+
+
+def check_internal_script_refs(root: Path) -> list[str]:
+    errors = []
+    d = root / "tools" / "stratamot"
+    if not d.is_dir():
+        return errors
+    for py in sorted(d.rglob("*.py")):
+        rel = py.relative_to(root)
+        for lineno, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
+            for match in SIBLING_SCRIPT_RE.finditer(line):
+                target = py.parent / match.group(1)
+                if not target.is_file():
+                    errors.append(f"[broken_script_ref] {rel}:{lineno} references missing sibling script '{match.group(1)}'")
     return errors
 
 
@@ -163,6 +227,9 @@ def run_all_checks(root: Path = REPO_ROOT) -> list[str]:
     errors.extend(check_tracked_artifacts(root))
     errors.extend(check_model_ast_invariants(root))
     errors.extend(check_config_hygiene(root))
+    errors.extend(check_no_legacy_ride_tokens(root))
+    errors.extend(check_official_motip_untouched(root))
+    errors.extend(check_internal_script_refs(root))
     errors.extend(check_compat_guards(root))
     return errors
 

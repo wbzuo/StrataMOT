@@ -108,14 +108,14 @@ def inference_settings(config, dormant_enabled):
 
     assignment = resolve_assignment_protocol(config)
     return {
-        "motip_protocol": bool(config.get("RIDE_MOTIP_PROTOCOL", False)),
+        "motip_protocol": bool(config.get("MOTIP_PROTOCOL", True)),
         "assignment_protocol": assignment,
         "id_thresh": float(config.get("ID_THRESH", 0.2)) if assignment == "object-max" else None,
         "dormant_enabled": dormant_enabled,
     }
 
 
-def mot_rows(frame_number, track_ids, boxes, scores, image_hw, area_threshold=0, *, motip_protocol=False):
+def mot_rows(frame_number, track_ids, boxes, scores, image_hw, area_threshold=0, *, motip_protocol=True):
     if frame_number < 1:
         raise ValueError("MOT frame numbers start at 1")
     if len(track_ids) != len(boxes) or len(scores) != len(boxes):
@@ -126,7 +126,6 @@ def mot_rows(frame_number, track_ids, boxes, scores, image_hw, area_threshold=0,
     if motip_protocol:
         from utils.box_ops import box_cxcywh_to_xywh
 
-        # Keep the official tensor arithmetic before converting to Python floats.
         xywh = box_cxcywh_to_xywh(boxes) * boxes.new_tensor([width, height, width, height])
         valid = (boxes[:, 2] * width * boxes[:, 3] * height) > area_threshold
         return [
@@ -184,24 +183,20 @@ def _iter_sequence_frames(sequence_dataset, limit, num_workers=0):
 
 def run_sequence(model, adapter, updater, sequence_dataset, config, device, destination,
                  max_frames=None, num_workers=0):
+    """Run strictly causal tracking on a single sequence using UnifiedIdentityMemory."""
     import torch
     from models.stratamot.detection_adapter import run_detector_with_backbone_feats
-    from models.stratamot.track_memory import TrackMemory, active_max_age, resolve_history_length
+    from models.stratamot.unified_memory import UnifiedIdentityMemory
     from tools.stratamot.dormant_bank import build_dormant_bank
 
     dormant_bank = build_dormant_bank(config)
-    memory = TrackMemory(
-        hidden_dim=int(config.get("RIDE_DIM", config.get("FEATURE_DIM", 256))),
-        history_length=resolve_history_length(config),
-        max_age=active_max_age(config),
-        dormant_bank=dormant_bank,
-        anchor_grace_frames=float(config.get("RIDE_ANCHOR_GRACE_FRAMES", 0.0)),
-        anchor_halflife=float(config.get("RIDE_ANCHOR_HALFLIFE", 0.0)),
-    )
+    memory = UnifiedIdentityMemory.from_config(config, dormant_bank=dormant_bank)
+    if updater is not None:
+        memory.updater = updater
     limit = len(sequence_dataset) if max_frames is None else min(len(sequence_dataset), max_frames)
     area_threshold = float(config.get("AREA_THRESH", 0))
     image_hw = sequence_dataset.seq_hw()
-    motip_protocol = bool(config.get("RIDE_MOTIP_PROTOCOL", False))
+    motip_protocol = bool(config.get("MOTIP_PROTOCOL", True))
     use_roi_reid = bool(getattr(model, "use_roi_reid", False))
     compute_seconds = 0.0
     start = time.perf_counter()
@@ -221,9 +216,9 @@ def run_sequence(model, adapter, updater, sequence_dataset, config, device, dest
             features, boxes, scores = detections["features"], detections["boxes"], detections["scores"]
             det_reid = (model.extract_roi_reid(det_raw, boxes, det_raw["valid_hw"], det_raw["padded_hw"], batch_index=0)
                         if use_roi_reid else None)
-            state = memory.as_dict(timestamp, device=device, dtype=features.dtype)
+            state = memory.read(timestamp, device=device, dtype=features.dtype)
             predictions = model(features, boxes, scores, state, det_reid=det_reid)
-            identities = updater(memory, model, predictions, features, boxes, scores, timestamp, det_reid=det_reid)
+            identities = memory.write(model, predictions, features, boxes, scores, timestamp, det_reid=det_reid)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             compute_seconds += time.perf_counter() - frame_start
@@ -246,19 +241,17 @@ def main(argv=None):
     root = Path(__file__).resolve().parents[2]
     import torch
     from data.seq_dataset import SeqDataset
-    from models.stratamot.detection_adapter import DetectionAdapter, run_detector_with_backbone_feats
-    from models.stratamot.track_memory import resolve_assignment_protocol
-    from models.stratamot.track_updater import TrackUpdater
-    from tools.stratamot.build import build_model, load_config, load_ours_state_dict, validate_model_config
+    from models.stratamot.detection_adapter import DetectionAdapter
+    from tools.stratamot.build import build_model, load_config, load_stratamot_state_dict, validate_model_config
 
     config = load_config(args.config_path)
-    config["RIDE_BOOTSTRAP_EMPTY"] = args.bootstrap_empty or bool(config.get("RIDE_BOOTSTRAP_EMPTY", False))
+    config["BOOTSTRAP_EMPTY"] = args.bootstrap_empty or bool(config.get("BOOTSTRAP_EMPTY", False))
     allow_tf32 = bool(config.get("ALLOW_TF32", False))
     if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
         torch.backends.cuda.matmul.allow_tf32 = allow_tf32
     if hasattr(torch.backends, "cudnn"):
         torch.backends.cudnn.allow_tf32 = allow_tf32
-    torch.set_num_threads(int(config.get("RIDE_CPU_THREADS", 4)))
+    torch.set_num_threads(int(config.get("CPU_THREADS", 4)))
     if args.device:
         config["DEVICE"] = args.device
     if args.max_longer is not None:
@@ -284,23 +277,15 @@ def main(argv=None):
         checkpoint=str(checkpoint_path), dataset=name, split=split, device=str(device),
         sequences=list(sequences), expected_sequence_count=len(dataset.sequence_infos),
         **evaluation_provenance(config, checkpoint_path, root, output_dir),
-        **inference_settings(config, bool(config.get("RIDE_DORMANT_ENABLED", False))),
+        **inference_settings(config, bool(config.get("DORMANT_ENABLED", False))),
     )
     model, _ = build_model(config, load_pretrain=False)
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if checkpoint.get("config"):
         validate_model_config(checkpoint["config"], config)
-    load_ours_state_dict(model, checkpoint.get("model", checkpoint), strict=True)
+    load_stratamot_state_dict(model, checkpoint.get("model", checkpoint), strict=True)
     model.to(device).eval()
     adapter = DetectionAdapter(config=config)
-    updater = TrackUpdater(
-        min_birth_score=float(config.get("NEWBORN_THRESH", 0.6)),
-        bootstrap_empty=config["RIDE_BOOTSTRAP_EMPTY"],
-        strict_birth=bool(config.get("RIDE_MOTIP_PROTOCOL", False)),
-        protocol=resolve_assignment_protocol(config),
-        id_thresh=float(config.get("ID_THRESH", 0.2)),
-        velocity_ema=float(config.get("RIDE_VELOCITY_EMA", 1.0)),
-    )
     statistics = {}
     max_longer = int(config.get("INFERENCE_MAX_LONGER") or 1440)
     max_shorter = min(int(config.get("INFERENCE_MAX_SHORTER") or 800), max_longer - 1)
@@ -311,7 +296,7 @@ def main(argv=None):
             max_longer=max_longer,
             size_divisibility=int(config.get("SIZE_DIVISIBILITY", 0)),
         )
-        statistics[sequence] = run_sequence(model, adapter, updater, frames, config, device,
+        statistics[sequence] = run_sequence(model, adapter, None, frames, config, device,
                                             tracker_dir / f"{sequence}.txt", args.max_frames,
                                             num_workers=args.num_workers)
     protocol["sequence_statistics"] = statistics

@@ -80,22 +80,24 @@ def _resolve_hw(hw, batch_index: int = 0) -> tuple[float, float]:
 
 def gate_foreground_bce_loss(gate_2d: torch.Tensor, gt_boxes_list, valid_hw_list, padded_hw) -> torch.Tensor:
     """Class-balanced BCE encouraging semantic gate maps to focus on foreground targets."""
+    del padded_hw
     bsz, fh, fw = gate_2d.shape
     losses = []
     for b in range(bsz):
         vh, vw = _resolve_hw(valid_hw_list[b] if not isinstance(valid_hw_list, torch.Tensor) else valid_hw_list, b)
-        ph, pw = _resolve_hw(padded_hw, b)
-        vfh = max(1, min(fh, int(round(vh * fh / max(ph, 1.0)))))
-        vfw = max(1, min(fw, int(round(vw * fw / max(pw, 1.0)))))
+        sx = min(float(fw), vw / 4.0)
+        sy = min(float(fh), vh / 4.0)
+        vfh = max(1, min(fh, math.ceil(sy)))
+        vfw = max(1, min(fw, math.ceil(sx)))
         g = gate_2d[b, :vfh, :vfw].float().clamp(1e-5, 1.0 - 1e-5)
         fg_mask = torch.zeros((vfh, vfw), dtype=torch.bool, device=g.device)
         boxes = gt_boxes_list[b]
         if len(boxes) > 0:
             for cx, cy, bw, bh in boxes.detach().float().cpu().tolist():
-                x1 = max(0, int((cx - 0.5 * bw) * vfw))
-                y1 = max(0, int((cy - 0.5 * bh) * vfh))
-                x2 = min(vfw, int((cx + 0.5 * bw) * vfw) + 1)
-                y2 = min(vfh, int((cy + 0.5 * bh) * vfh) + 1)
+                x1 = max(0, int((cx - 0.5 * bw) * sx))
+                y1 = max(0, int((cy - 0.5 * bh) * sy))
+                x2 = min(vfw, int((cx + 0.5 * bw) * sx) + 1)
+                y2 = min(vfh, int((cy + 0.5 * bh) * sy) + 1)
                 if x2 > x1 and y2 > y1:
                     fg_mask[y1:y2, x1:x2] = True
         if not fg_mask.any() or fg_mask.all():

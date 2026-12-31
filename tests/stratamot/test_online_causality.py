@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from models.stratamot import OursTracker, TrackUpdater
+from models.stratamot import StrataMOT, TrackUpdater
 from tools.stratamot.evaluate import run_sequence
 
 
@@ -26,12 +26,12 @@ class Detector(torch.nn.Module):
 def tracker():
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
-        config = dict(RIDE_DIM=32, RIDE_HEADS=4, RIDE_FFN_DIM=64,
-                      RIDE_DECODER_HISTORY=False, RIDE_USE_MOTION_VARIANCE=False,
-                      RIDE_HISTORY_LENGTH=29, RIDE_DORMANT_ENABLED=True,
-                      RIDE_DORMANT_USE_ROI_REID=False)
-        model = OursTracker(detector=Detector(), config=config).eval()
-        # Ensure two births followed by matches even with untrained weights.
+        config = dict(
+            DETR_HIDDEN_DIM=32, DETR_NUM_HEADS=4, DETR_DIM_FEEDFORWARD=64,
+            HISTORY_LENGTH=29, USE_ROI_REID=False,
+            DORMANT_ENABLED=True, DORMANT_USE_ROI_REID=False,
+        )
+        model = StrataMOT(detector=Detector(), config=config).eval()
         with torch.no_grad():
             model.birth_head[-1].bias.fill_(2)
             model.association_head[-1].bias.fill_(10)
@@ -41,7 +41,7 @@ def tracker():
 def replay(model, path, shifts, labels=None):
     frames = Frames((torch.tensor(shift), f"{i:08d}.jpg")
                     for i, shift in enumerate(shifts, 1))
-    updater = TrackUpdater()
+    updater = TrackUpdater(protocol="hungarian")
     scores = []
 
     def observe(memory, tracker, predictions, *args, **kwargs):
@@ -76,7 +76,7 @@ def test_gt_permutation_preserves_closed_loop_predictions(tracker, tmp_path):
 def test_inference_without_annotations(tracker, tmp_path):
     rows, _ = replay(tracker, tmp_path / "mot.txt", [0., .01, .02])
     for i in range(3):
-        frame_rows = rows[2*i:2*i+2]
+        frame_rows = rows[2 * i:2 * i + 2]
         assert {int(row.split(",")[0]) for row in frame_rows} == {i + 1}
         assert {int(row.split(",")[1]) for row in frame_rows} == {1, 2}
 

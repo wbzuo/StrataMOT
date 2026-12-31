@@ -1,12 +1,11 @@
 """MOTIP-aligned full-clip parallel training engine for StrataMOT.
 
-Runs DETR once across all T frames (uniformly sampling DETR_NUM_TRAIN_FRAMES with
-gradients and chunking no_grad frames without caching unused backbone maps), then
-constructs G independent perturbed causal trajectories and evaluates L1+L2 memory
+Runs DETR once across all T frames (no_grad chunks first, then uniform grad frames),
+then constructs G independent perturbed causal trajectories and evaluates L1+L2 memory
 and the sparse bipartite decoder across all B*G*T frames in batched GPU passes.
 
-Strictly shares the exact same OursTracker weights and mathematical equations as
-online frame-by-frame inference when RIDE_L1_DECOUPLED_STATE=True.
+Strictly shares the exact same StrataMOT weights and mathematical equations as
+online frame-by-frame inference when L1_DECOUPLED_STATE=True.
 """
 from __future__ import annotations
 
@@ -55,21 +54,21 @@ def _match_with_source(detector_criterion, raw_outputs, targets, matcher_source)
 
 
 def _run_parallel_detr(model, batch, detector_criterion, config, *, total, metrics):
-    """Run MOTIP-aligned full-clip DETR forward: uniform grad frames + big-chunk no_grad."""
+    """Run MOTIP-aligned full-clip DETR forward: no_grad chunks first, then uniform grad frames."""
     images, annotations = batch["images"], batch["annotations"]
     batch_size, length = images.tensors.shape[:2]
     device = images.tensors.device
     padded_hw = tuple(images.tensors.shape[-2:])
 
     use_roi_reid = bool(getattr(model, "use_roi_reid", False))
-    reid_use_ctx = use_roi_reid and bool(config.get("RIDE_ROI_REID_USE_CONTEXT", False))
-    reid_clean_iou_max = float(config.get("RIDE_ROI_REID_CLEAN_IOU_MAX", 0.30))
+    reid_use_ctx = use_roi_reid and bool(config.get("ROI_REID_USE_CONTEXT", True))
+    reid_clean_iou_max = float(config.get("ROI_REID_CLEAN_IOU_MAX", 0.30))
     detr_train_cfg = config.get("DETR_NUM_TRAIN_FRAMES")
     detr_peft_mode = str(config.get("DETR_PEFT_MODE", "full")).strip().lower()
-    matcher_source = str(config.get("RIDE_MATCHER_SOURCE", "official_aux")).strip().lower()
+    matcher_source = str(config.get("MATCHER_SOURCE", "official_aux")).strip().lower()
     if matcher_source not in ("official_aux", "final"):
-        raise ValueError(f"Unsupported RIDE_MATCHER_SOURCE: {matcher_source!r}")
-    full_clip_detr_norm = bool(config.get("RIDE_DETR_FULL_CLIP_NORM", True))
+        raise ValueError(f"Unsupported MATCHER_SOURCE: {matcher_source!r}")
+    full_clip_detr_norm = bool(config.get("DETR_FULL_CLIP_NORM", True))
     freeze_detr = (
         detr_peft_mode == "frozen"
         or (detr_train_cfg is not None and int(detr_train_cfg) == 0)
@@ -86,9 +85,8 @@ def _run_parallel_detr(model, batch, detector_criterion, config, *, total, metri
     grad_set = set(grad_frames)
     nograd_frames = [t for t in range(length) if t not in grad_set]
 
-    # When DETR is frozen, keep backbone C2/C3/C4 ONLY on a small subset of frames for RoI-ReID loss.
     if use_roi_reid and freeze_detr:
-        reid_k = max(1, min(length, int(config.get("RIDE_FROZEN_REID_FRAMES", 4))))
+        reid_k = max(1, min(length, int(config.get("FROZEN_REID_FRAMES", 4))))
         reid_anchor_frames = set(sorted(random.sample(range(length), reid_k)))
     elif use_roi_reid:
         reid_anchor_frames = set(grad_frames)
@@ -99,7 +97,6 @@ def _run_parallel_detr(model, batch, detector_criterion, config, *, total, metri
     matches_by_t = {}
     reid_ctx_gallery = [([], []) for _ in range(batch_size)] if reid_use_ctx else None
 
-    # Match official MOTIP order (train.py): run no_grad chunks FIRST, then grad frames.
     if nograd_frames:
         det_chunk = resolve_detr_context_chunk(config, len(nograd_frames), batch_size=batch_size)
         with _no_grad_autocast_safe(device.type):
@@ -123,7 +120,6 @@ def _run_parallel_detr(model, batch, detector_criterion, config, *, total, metri
                     for b in range(batch_size) for t_idx in chunk_ts
                 ]
                 chunk_matches = _match_with_source(detector_criterion, chunk_raw, flat_targets, matcher_source)
-                # Batch pure-visual context RoI-ReID extraction across the entire no_grad chunk (1 FPN pass per 10f).
                 if reid_use_ctx:
                     chunk_vhw = chunk_raw.get("valid_hw")
                     if chunk_vhw is not None and torch.is_tensor(chunk_vhw) and chunk_vhw.ndim == 2:
@@ -173,7 +169,6 @@ def _run_parallel_detr(model, batch, detector_criterion, config, *, total, metri
                             frame_raw.pop(bk, None)
                     raw_by_t[t_idx] = frame_raw
                     matches_by_t[t_idx] = [chunk_matches[b * chunk_len + offset] for b in range(batch_size)]
-                # Free outer chunk_raw (holding up to 20 frames of C2/C3/C4) before allocating the next chunk.
                 del chunk_raw, flat_imgs, flat_masks, chunk_matches
 
     if grad_frames:
@@ -202,9 +197,6 @@ def _run_parallel_detr(model, batch, detector_criterion, config, *, total, metri
         else:
             g_matches = g_matches_crit
 
-        # Exact official MOTIP full-clip num_boxes normalization without running loss on no_grad frames:
-        # SetCriterion divides every differentiable loss linearly by num_boxes_grad; rescaling by
-        # (num_boxes_grad / num_boxes_full) yields bit-exact gradients to full-clip SetCriterion.
         if full_clip_detr_norm and len(grad_frames) < length:
             grad_box_sum = sum(len(t["labels"]) for t in g_targets)
             full_box_sum = sum(
@@ -246,12 +238,11 @@ def _add_parallel_qsc_and_reid_losses(model, batch, raw_by_t, matches_by_t, grad
     device = images.tensors.device
     padded_hw = tuple(images.tensors.shape[-2:])
 
-    # 1. Orth-QSC across grad frames with optional full-clip detached gallery.
-    q_supcon_w = float(config.get("RIDE_QUERY_SUPCON_WEIGHT", 0.0))
+    q_supcon_w = float(config.get("QUERY_SUPCON_WEIGHT", 0.2))
     if q_supcon_w > 0.0 and grad_frames:
-        q_temp = float(config.get("RIDE_QUERY_SUPCON_TEMP", 0.07))
-        q_use_ctx = bool(config.get("RIDE_QUERY_SUPCON_USE_CONTEXT", False))
-        q_clean_iou = float(config.get("RIDE_QUERY_SUPCON_CLEAN_IOU_MAX", 0.0))
+        q_temp = float(config.get("QUERY_SUPCON_TEMP", 0.07))
+        q_use_ctx = bool(config.get("QUERY_SUPCON_USE_CONTEXT", True))
+        q_clean_iou = float(config.get("QUERY_SUPCON_CLEAN_IOU_MAX", 0.30))
         grad_set = set(grad_frames)
         nograd_frames = [t for t in range(length) if t not in grad_set]
 
@@ -282,25 +273,21 @@ def _add_parallel_qsc_and_reid_losses(model, batch, raw_by_t, matches_by_t, grad
 
         q_loss_sum, q_pos_sum, q_neg_sum, q_valid_b, q_anchors = total * 0.0, 0.0, 0.0, 0, 0
         project_fn = getattr(model, "project_qsc", None)
-        qsc_proj = getattr(model, "qsc_proj", None)
         for b in range(batch_size):
             a_l, a_id_l = _gather_q(grad_frames, b, detach=False)
             if not a_l:
                 continue
             a_raw = torch.cat(a_l, dim=0)
             a_id = torch.cat(a_id_l, dim=0)
-            if project_fn is not None:
-                a_emb = project_fn(a_raw)
-            else:
-                a_emb = qsc_proj(a_raw) if qsc_proj is not None else a_raw
+            a_emb = project_fn(a_raw) if project_fn is not None else a_raw
             g_emb = g_id = None
             if q_use_ctx and nograd_frames:
                 g_l, g_id_l = _gather_q(nograd_frames, b, detach=True)
                 if g_l:
                     g_raw = torch.cat(g_l, dim=0)
-                    if project_fn is not None or qsc_proj is not None:
+                    if project_fn is not None:
                         with _no_grad_autocast_safe(device.type):
-                            g_emb = project_fn(g_raw) if project_fn is not None else qsc_proj(g_raw)
+                            g_emb = project_fn(g_raw)
                     else:
                         g_emb = g_raw
                     g_id = torch.cat(g_id_l, dim=0)
@@ -320,12 +307,11 @@ def _add_parallel_qsc_and_reid_losses(model, batch, raw_by_t, matches_by_t, grad
             metrics["query_supcon_sim_count"] = metrics.get("query_supcon_sim_count", 0.0) + float(q_valid_b)
             metrics["query_supcon_anchors"] = metrics.get("query_supcon_anchors", 0.0) + float(q_anchors)
 
-    # 2. Pure-Visual RoI-ReID + Foreground Gate BCE on anchor frames.
     use_roi_reid = bool(getattr(model, "use_roi_reid", False))
-    reid_w = float(config.get("RIDE_ROI_REID_LOSS_WEIGHT", 0.0))
-    fg_bce_w = float(config.get("RIDE_ROI_REID_FG_BCE_WEIGHT", 0.1))
-    reid_clean_iou_max = float(config.get("RIDE_ROI_REID_CLEAN_IOU_MAX", 0.30))
-    reid_clean_score_min = float(config.get("RIDE_ROI_REID_CLEAN_SCORE_MIN", 0.50))
+    reid_w = float(config.get("ROI_REID_LOSS_WEIGHT", 0.2))
+    fg_bce_w = float(config.get("ROI_REID_FG_BCE_WEIGHT", 0.1))
+    reid_clean_iou_max = float(config.get("ROI_REID_CLEAN_IOU_MAX", 0.30))
+    reid_clean_score_min = float(config.get("ROI_REID_CLEAN_SCORE_MIN", 0.50))
     if use_roi_reid and reid_anchor_frames and (reid_w > 0.0 or fg_bce_w > 0.0):
         reid_sup_embs = [[] for _ in range(batch_size)]
         reid_sup_ids = [[] for _ in range(batch_size)]
@@ -373,7 +359,7 @@ def _add_parallel_qsc_and_reid_losses(model, batch, raw_by_t, matches_by_t, grad
                 raw.pop(bk, None)
 
         if reid_w > 0.0:
-            temp = float(config.get("RIDE_ROI_REID_TEMP", 0.07))
+            temp = float(config.get("ROI_REID_TEMP", 0.07))
             reid_loss_sum, pos_sum, neg_sum, valid_b = total * 0.0, 0.0, 0.0, 0
             for b in range(batch_size):
                 g_emb = g_id = None
@@ -417,32 +403,25 @@ def _add_parallel_qsc_and_reid_losses(model, batch, raw_by_t, matches_by_t, grad
 
 def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_by_bt,
                                       frame_times_by_bt, config, *, rng=None, annotations=None):
-    """Build G perturbed causal trajectory observation tables for all (b, g) groups.
-
-    When RIDE_PARALLEL_USE_OFFICIAL_TRAJ=True and annotations contain MOTIP's
-    TurnIntoTrajectoryAndUnknown fields, directly consumes official trajectory_ann_idxs
-    and trajectory_id_masks (with optional additive overlap-switch). Otherwise constructs
-    G StrataMOT perturbed trajectories (birth-drop, occlusion, dropout, overlap-switch).
-    """
+    """Build G perturbed causal trajectory observation tables for all (b, g) groups."""
     r = rng if rng is not None else random
     batch_size = len(selected_by_bt)
     length = len(selected_by_bt[0])
-    use_official_traj = bool(config.get("RIDE_PARALLEL_USE_OFFICIAL_TRAJ", False))
-    num_groups = max(1, int(config.get("RIDE_PARALLEL_GROUPS", config.get("AUG_NUM_GROUPS", 4))))
-    p_occ = float(config.get("RIDE_PARALLEL_OCCLUSION_PROB", config.get("AUG_TRAJECTORY_OCCLUSION_PROB", 0.5)))
-    occ_max_span = int(config.get("RIDE_PARALLEL_OCCLUSION_MAX_SPAN", 0))
-    p_drop = float(config.get("RIDE_OBSERVATION_DROPOUT", 0.0))
-    p_birth_drop = float(config.get("RIDE_BIRTH_DROP_TRACK_PROB", 0.0))
-    p_ov_switch = float(config.get("RIDE_OVERLAP_SWITCH_PROB", 0.0))
-    ov_min_iou = float(config.get("RIDE_OVERLAP_SWITCH_IOU", 0.40))
-    p_rand_switch = float(config.get("RIDE_PARALLEL_SWITCH_PROB", 0.0))
-    min_birth_score = float(config.get("RIDE_PARALLEL_MIN_TRACK_SCORE", 0.0))
+    use_official_traj = bool(config.get("PARALLEL_USE_OFFICIAL_TRAJ", False))
+    num_groups = max(1, int(config.get("AUG_NUM_GROUPS", 6)))
+    p_occ = float(config.get("AUG_TRAJECTORY_OCCLUSION_PROB", 0.5))
+    occ_max_span = int(config.get("PARALLEL_OCCLUSION_MAX_SPAN", 0))
+    p_drop = float(config.get("OBSERVATION_DROPOUT", 0.0))
+    p_birth_drop = float(config.get("BIRTH_DROP_TRACK_PROB", 0.0))
+    p_ov_switch = float(config.get("OVERLAP_SWITCH_PROB", 0.0))
+    ov_min_iou = float(config.get("OVERLAP_SWITCH_IOU", 0.40))
+    p_rand_switch = float(config.get("AUG_TRAJECTORY_SWITCH_PROB", 0.0))
+    min_birth_score = float(config.get("PARALLEL_MIN_TRACK_SCORE", 0.0))
 
     device = selected_by_bt[0][0]["features"].device
     feat_dtype = selected_by_bt[0][0]["features"].dtype
     dim = selected_by_bt[0][0]["features"].shape[-1]
 
-    # Pre-index per-(b, t) GT id -> detection row index in selected_by_bt[b][t].
     gt_map_bt = []
     unique_ids_b = []
     for b in range(batch_size):
@@ -463,7 +442,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
         gt_map_bt.append(b_maps)
         unique_ids_b.append(seen)
 
-    # Concatenate per-(b, t) selected detections once so overlap check & trajectory gather avoid per-frame syncs.
     bt_det_off = [[0] * length for _ in range(batch_size)]
     flat_feats_l, flat_boxes_l, flat_scores_l, flat_miou_l = [], [], [], []
     running_off = 0
@@ -479,7 +457,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
                 flat_miou_l.append(max_iou_by_bt[b][t].float())
                 running_off += n_sel
 
-    # Precompute overlapping GT pairs per (b, t) on CPU from a single D2H copy (0 per-frame GPU syncs).
     ov_pairs_bt = []
     if p_ov_switch > 0.0:
         all_boxes_cpu = (
@@ -507,7 +484,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
     track_b = []
     track_g = []
     track_gt = []
-    # Store (b, t, det_j) index per (u, t), or -1 if missing/dropped.
     det_idx_rows = []
     drop_count = 0
     switch_count = 0
@@ -531,8 +507,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
             gid_to_local = {gid: idx for idx, gid in enumerate(gids)}
             n_trks = len(gids)
             if has_official_fields:
-                # Directly consume official MOTIP TurnIntoTrajectoryAndUnknown slots (occlusion + switch).
-                # Slot n corresponds to the same GT identity across all t via unknown_ann_idxs / ann["id"].
                 n_slots = int(annotations[b][0]["trajectory_ann_idxs"].shape[-1])
                 slot_gt_id = [-1] * n_slots
                 for t in range(length):
@@ -567,7 +541,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
                     for gid, det_j in gt_map_bt[b][t].items():
                         mat[gid_to_local[gid]][t] = det_j
 
-                # 1. Birth-drop: erase history before a random frame so mid-clip births are supervised.
                 if p_birth_drop > 0.0 and length > 2:
                     for row in mat:
                         valid_ts = [t for t in range(length) if row[t] >= 0]
@@ -579,7 +552,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
                                     row[t] = -1
                                     drop_count += 1
 
-                # 2. Contiguous occlusion drop (MOTIP-aligned).
                 if p_occ > 0.0 and length > 2:
                     for row in mat:
                         if r.random() < p_occ:
@@ -591,7 +563,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
                                     row[t] = -1
                                     drop_count += 1
 
-                # 3. Per-frame random observation dropout.
                 if p_drop > 0.0:
                     for row in mat:
                         for t in range(length):
@@ -599,7 +570,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
                                 row[t] = -1
                                 drop_count += 1
 
-                # 4. Optional MOTIP-style random trajectory switch.
                 if p_rand_switch > 0.0 and n_trks >= 2:
                     for t in range(length):
                         active_l = [l_i for l_i in range(n_trks) if mat[l_i][t] >= 0 and r.random() < p_rand_switch]
@@ -611,7 +581,6 @@ def build_perturbed_trajectory_groups(selected_by_bt, identities_by_bt, max_iou_
                                 mat[l_dst][t] = val
                             switch_count += len(active_l)
 
-            # Crowd overlap-switch (proposed StrataMOT self-protection perturbation; also composable).
             if p_ov_switch > 0.0:
                 for t in range(length):
                     ov_pairs = ov_pairs_bt[b][t]
@@ -716,10 +685,7 @@ def _empty_packed_memory(dim, hist_len, feat_dtype, device):
 def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
     """Vectorized, sync-free causal rollout of decoupled L1+L2+Velocity+Anchor across all U tracks & T frames.
 
-    Uses pure masked GPU updates inside the time loop (zero per-frame .nonzero()/.item() CPU-GPU syncs),
-    producing mathematically identical snapshots to online TrackMemory + TrackUpdater.
-    When ``return_packed=True``, returns all active track snapshots sorted by (bg, t) stream order in a
-    single contiguous memory dict for zero-copy full-window decoder input.
+    Includes clean-write-gate box protection (CLEAN_GATE_BOX) and zero-sync observability counters.
     """
     obs_valid = traj["obs_valid"]
     obs_feat = traj["obs_feat"]
@@ -743,19 +709,20 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
                 track_gt=torch.empty((0,), dtype=torch.long, device=device),
                 stream_ids=torch.empty((0,), dtype=torch.long, device=device),
                 trk_counts=[0] * total_streams,
+                stats={},
             ), 0
         return [None] * length, 0
 
     max_age = active_max_age(config)
-    vel_ema = float(config.get("RIDE_VELOCITY_EMA", 1.0))
-    vel_jump_gate = bool(config.get("RIDE_VELOCITY_JUMP_GATE", False))
-    anchor_grace = float(config.get("RIDE_ANCHOR_GRACE_FRAMES", 0.0))
-    anchor_half = float(config.get("RIDE_ANCHOR_HALFLIFE", 0.0))
+    vel_ema = float(config.get("VELOCITY_EMA", 0.6))
+    vel_jump_gate = bool(config.get("VELOCITY_JUMP_GATE", False))
+    anchor_grace = float(config.get("ANCHOR_GRACE_FRAMES", 0.0))
+    anchor_half = float(config.get("ANCHOR_HALFLIFE", 0.0))
     use_clean_gate = bool(getattr(model, "use_clean_residual_gate", False))
-    use_gru_gate = bool(getattr(model, "use_memory_gru_gate", False))
+    use_clean_gate_box = bool(getattr(model, "use_clean_gate_box", False))
     use_motion = bool(getattr(model, "use_motion", True))
     motion_damping = str(getattr(model, "motion_damping", "none"))
-    bptt_steps = int(config.get("RIDE_PARALLEL_L1_BPTT_STEPS", 0))
+    bptt_steps = int(config.get("PARALLEL_L1_BPTT_STEPS", 0))
 
     born = torch.zeros((num_u,), dtype=torch.bool, device=device)
     obs_count = torch.zeros((num_u,), dtype=torch.long, device=device)
@@ -785,7 +752,16 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
     zero_g_1 = torch.zeros((1, 1, 1), dtype=torch.float32, device=device)
     zero_g_2 = torch.zeros((1, 1), dtype=torch.float32, device=device)
 
-    # Parallel per-key snapshot buffers for t = 1..length-1 (t=0 always has 0 active tracks).
+    # Zero-sync observability accumulators for clean_write_gate and adaptive motion damping.
+    gate_alpha_sum = torch.zeros((), dtype=torch.float32, device=device)
+    gate_alpha_cnt = torch.zeros((), dtype=torch.float32, device=device)
+    gate_clean_sum = torch.zeros((), dtype=torch.float32, device=device)
+    gate_clean_cnt = torch.zeros((), dtype=torch.float32, device=device)
+    gate_ov_sum = torch.zeros((), dtype=torch.float32, device=device)
+    gate_ov_cnt = torch.zeros((), dtype=torch.float32, device=device)
+    damp_gamma_sum = torch.zeros((), dtype=torch.float32, device=device)
+    damp_gamma_cnt = torch.zeros((), dtype=torch.float32, device=device)
+
     raw_active = []
     s_queries, s_hfeat, s_hbox, s_htime, s_hqual, s_cnt = [], [], [], [], [], []
     s_afeat, s_abox, s_atime, s_aqual, s_ages, s_vis, s_vel, s_now = [], [], [], [], [], [], [], []
@@ -848,14 +824,19 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
             is_match = valid_t & still_active
             m_col = is_match[:, None]
             b_col = is_birth[:, None]
-            v_col = valid_t[:, None]
 
             gaps = (now_t - last_time).clamp_min(1e-6)
             if use_motion:
                 eff_gap = model._damped_horizon(gaps, query, velocity) if motion_damping != "none" else gaps
-                pred_b = last_box + velocity * eff_gap[:, None]
+                pred_b = last_box.detach() + velocity * eff_gap[:, None]
+                if motion_damping != "none" and hasattr(model, "_damping_gamma"):
+                    gamma_t = model._damping_gamma(query.detach(), velocity.detach())
+                    if gamma_t is not None:
+                        m_f = is_match.float()
+                        damp_gamma_sum = damp_gamma_sum + (gamma_t.detach() * m_f).sum()
+                        damp_gamma_cnt = damp_gamma_cnt + m_f.sum()
             else:
-                pred_b = last_box
+                pred_b = last_box.detach()
             pred_h = pred_b[:, 3].detach().clamp_min(1e-4)
             dist = (b_t[:, :2].detach() - pred_b[:, :2].detach()).norm(dim=-1) / pred_h
             motion_jump = torch.tanh(dist)
@@ -864,18 +845,32 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
             clean_m = s_t * (1.0 - iou_t).clamp_min(0.0) * 0.5 * (1.0 - 0.5 * motion_jump)
 
             write_alpha = None
+            eff_box = b_t
             if use_clean_gate:
                 write_alpha = model.compute_clean_write_gate(q_mat)
                 upd_q = model.update_query(f_t, b_t, gaps, query, quality=q_mat, prev_queries=query)
                 l2_f = last_feat + write_alpha.to(dtype=feat_dtype) * (f_t - last_feat)
-            elif use_gru_gate:
-                upd_q = model.update_query(f_t, b_t, gaps, query, quality=q_mat)
-                l2_f = f_t
+                if use_clean_gate_box:
+                    pred_b_det = torch.cat((pred_b[:, :2].detach(), pred_b[:, 2:].detach().clamp_min(1e-5)), dim=-1)
+                    b_det = b_t.detach().float()
+                    blended = pred_b_det + write_alpha.float() * (b_det - pred_b_det)
+                    eff_box = torch.cat((blended[:, :2], blended[:, 2:].clamp_min(1e-5)), dim=-1)
+                with torch.no_grad():
+                    a_s = write_alpha.detach().squeeze(-1)
+                    m_f = is_match.float()
+                    clean_mask = (is_match & (iou_t < 0.30)).float()
+                    ov_mask = (is_match & (iou_t >= 0.40)).float()
+                    gate_alpha_sum = gate_alpha_sum + (a_s * m_f).sum()
+                    gate_alpha_cnt = gate_alpha_cnt + m_f.sum()
+                    gate_clean_sum = gate_clean_sum + (a_s * clean_mask).sum()
+                    gate_clean_cnt = gate_clean_cnt + clean_mask.sum()
+                    gate_ov_sum = gate_ov_sum + (a_s * ov_mask).sum()
+                    gate_ov_cnt = gate_ov_cnt + ov_mask.sum()
             else:
                 upd_q = model.update_query(f_t, b_t, gaps, query)
                 l2_f = f_t
 
-            raw_v = (b_t - last_box) / gaps[:, None]
+            raw_v = (b_t.detach().float() - last_box.detach().float()) / gaps[:, None]
             if vel_ema < 1.0:
                 if write_alpha is not None:
                     alpha_v = vel_ema * write_alpha.detach().reshape(-1, 1)
@@ -891,11 +886,10 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
             query = torch.where(m_col, upd_q.to(feat_dtype), torch.where(b_col, init_q, query))
             velocity = torch.where(m_col, upd_v, torch.where(b_col, zeros_vel, velocity))
             last_time = torch.where(valid_t, now_t, last_time)
-            last_box = torch.where(v_col, b_t, last_box)
+            last_box = torch.where(m_col, eff_box, torch.where(b_col, b_t, last_box))
             last_feat = torch.where(m_col, l2_f, torch.where(b_col, f_t, last_feat))
             born = born | is_birth
 
-            # FIFO history update without per-frame .nonzero() / .any() syncs.
             is_nf_m = is_match & (obs_count < hist_len)
             slot_m = is_nf_m[:, None] & (slots_arange == obs_count[:, None])
             b_s0 = b_col & slot0_mask
@@ -905,7 +899,7 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
                 torch.where(b_s0[:, :, None], f_t[:, None, :], torch.where(b_rest[:, :, None], zero_f_1, hist_feat)),
             )
             nf_box = torch.where(
-                slot_m[:, :, None], b_t[:, None, :],
+                slot_m[:, :, None], eff_box[:, None, :],
                 torch.where(b_s0[:, :, None], b_t[:, None, :], torch.where(b_rest[:, :, None], zero_g_1, hist_box)),
             )
             nf_time = torch.where(
@@ -921,7 +915,7 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
                 full_3 = full_m[:, None, None]
                 full_2 = full_m[:, None]
                 hist_feat = torch.where(full_3, torch.cat((hist_feat[:, 1:], l2_f[:, None, :]), dim=1), nf_feat)
-                hist_box = torch.where(full_3, torch.cat((hist_box[:, 1:], b_t[:, None, :]), dim=1), nf_box)
+                hist_box = torch.where(full_3, torch.cat((hist_box[:, 1:], eff_box[:, None, :]), dim=1), nf_box)
                 hist_time = torch.where(full_2, torch.cat((hist_time[:, 1:], now_t[:, None]), dim=1), nf_time)
                 hist_qual = torch.where(full_3, torch.cat((hist_qual[:, 1:], q_mat[:, None, :]), dim=1), nf_qual)
             else:
@@ -930,7 +924,6 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
                 is_match, (obs_count + 1).clamp_max(hist_len), torch.where(is_birth, ones_long, obs_count)
             )
 
-            # Grace-period clean anchor refresh.
             if anchor_half > 0.0:
                 dt_anc = (now_t - anc_time - anchor_grace).clamp_min(0.0)
                 eff_anc = anc_score * torch.pow(2.0, -dt_anc / anchor_half)
@@ -939,7 +932,7 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
             upd_anc = is_birth | (is_match & (clean_m > eff_anc))
             u_col = upd_anc[:, None]
             anc_feat = torch.where(u_col, torch.where(b_col, f_t, l2_f), anc_feat)
-            anc_box = torch.where(u_col, b_t, anc_box)
+            anc_box = torch.where(u_col, torch.where(b_col, b_t, eff_box), anc_box)
             anc_time = torch.where(upd_anc, now_t, anc_time)
             anc_qual = torch.where(u_col, torch.where(b_col, q_birth, q_mat), anc_qual)
             anc_score = torch.where(upd_anc, torch.where(is_birth, clean_b, clean_m), anc_score)
@@ -947,12 +940,26 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
         if bptt_steps > 0 and (t + 1) % bptt_steps == 0:
             query = query.detach()
             last_feat = last_feat.detach()
+            last_box = last_box.detach()
             hist_feat = hist_feat.detach()
+            hist_box = hist_box.detach()
             anc_feat = anc_feat.detach()
+            anc_box = anc_box.detach()
 
-    active_2d = torch.stack(raw_active, dim=0)  # [T - 1, U], row r -> frame t = r + 1
+    active_2d = torch.stack(raw_active, dim=0)
     cnt_2d = torch.stack(s_cnt, dim=0)
     max_hist_obs = int(cnt_2d.masked_fill(~active_2d, 0).amax().item())
+
+    rollout_stats = dict(
+        clean_gate_alpha_sum=gate_alpha_sum,
+        clean_gate_alpha_count=gate_alpha_cnt,
+        clean_gate_alpha_clean_sum=gate_clean_sum,
+        clean_gate_alpha_clean_count=gate_clean_cnt,
+        clean_gate_alpha_overlap_sum=gate_ov_sum,
+        clean_gate_alpha_overlap_count=gate_ov_cnt,
+        motion_damp_gamma_sum=damp_gamma_sum,
+        motion_damp_gamma_count=damp_gamma_cnt,
+    )
 
     if return_packed:
         act_r, act_u = active_2d.nonzero(as_tuple=True)
@@ -962,6 +969,7 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
                 track_gt=torch.empty((0,), dtype=torch.long, device=device),
                 stream_ids=torch.empty((0,), dtype=torch.long, device=device),
                 trk_counts=[0] * total_streams,
+                stats=rollout_stats,
             ), max_hist_obs
         act_stream = track_bg[act_u] * length + (act_r + 1)
         order = act_stream.argsort(stable=True)
@@ -1001,6 +1009,7 @@ def rollout_decoupled_memory(model, traj, config, *, return_packed=False):
             track_gt=track_gt[ord_u],
             stream_ids=ord_stream,
             trk_counts=trk_counts,
+            stats=rollout_stats,
         ), max_hist_obs
 
     snapshots = [None]
@@ -1048,7 +1057,6 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
     total = anchor_param.reshape(-1)[0] * 0
     metrics, gpu_metrics = {}, {}
 
-    # 1. MOTIP-aligned full-clip DETR forward (uniform grad frames + big-chunk no_grad).
     track_cuda_mem = device.type == "cuda"
     raw_by_t, matches_by_t, grad_frames, reid_anchor_frames, reid_ctx_gallery, total = _run_parallel_detr(
         model, batch, detector_criterion, config, total=total, metrics=metrics
@@ -1056,9 +1064,8 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
     if track_cuda_mem:
         metrics["mem_detr_alloc_mb_max"] = torch.cuda.memory_allocated(device) / (1024 ** 2)
 
-    # 2. Adapt detections and map GT identities once per (b, t).
     adapter = DetectionAdapter(config=config)
-    natural_only = bool(config.get("RIDE_PARALLEL_NATURAL_DETS", False))
+    natural_only = bool(config.get("PARALLEL_NATURAL_DETS", False))
     selected_by_bt = [[None] * length for _ in range(batch_size)]
     identities_by_bt = [[None] * length for _ in range(batch_size)]
     max_iou_by_bt = [[None] * length for _ in range(batch_size)]
@@ -1097,24 +1104,24 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
                 det_retained_sum += float(torch.isin(q_nat, sel["natural_indices"]).sum().item())
                 det_total_sum += float(len(q_idx))
 
-    # 3. Orth-QSC + Pure-Visual RoI-ReID + Foreground BCE losses.
     total = _add_parallel_qsc_and_reid_losses(
         model, batch, raw_by_t, matches_by_t, grad_frames, reid_anchor_frames, reid_ctx_gallery,
         selected_by_bt, identities_by_bt, config, total=total, metrics=metrics,
     )
-    # Release full-clip DETR dicts and context galleries before rollout & decoder stages.
     del raw_by_t, matches_by_t, reid_ctx_gallery
     if track_cuda_mem:
         metrics["mem_reid_alloc_mb_max"] = torch.cuda.memory_allocated(device) / (1024 ** 2)
 
-    # 4. Build G perturbed causal trajectory groups and roll out decoupled L1+L2 memory.
     traj = build_perturbed_trajectory_groups(
         selected_by_bt, identities_by_bt, max_iou_by_bt, frame_times_by_bt, config,
         annotations=annotations,
     )
     packed_trk, max_hist_obs = rollout_decoupled_memory(model, traj, config, return_packed=True)
+    for k, v in packed_trk.get("stats", {}).items():
+        gpu_metrics[k] = gpu_metrics[k] + v if k in gpu_metrics else v
     if track_cuda_mem:
         metrics["mem_rollout_alloc_mb_max"] = torch.cuda.memory_allocated(device) / (1024 ** 2)
+
     num_groups = traj["num_groups"]
     num_bg = traj["num_bg"]
     total_streams = num_bg * length
@@ -1124,14 +1131,12 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
     min_birth_score = float(config.get("NEWBORN_THRESH", 0.6))
     allow_missing = natural_only
 
-    # Organize per-stream (bg, t) descriptors & prefix offsets for zero-sync full-window / chunked decoding.
     stream_meta = [(bg // num_groups, bg, t) for bg in range(num_bg) for t in range(length)]
     all_trk_counts = packed_trk["trk_counts"]
     trk_stream_offs = [0] * (total_streams + 1)
     for s_i, cnt_i in enumerate(all_trk_counts):
         trk_stream_offs[s_i + 1] = trk_stream_offs[s_i] + cnt_i
 
-    # Pre-pad per-(b, t) GT ids & boxes once for vectorized motion-target lookup (0 per-stream syncs).
     g_max = max((len(gt_ids_by_bt[b][t]) for b in range(batch_size) for t in range(length)), default=0)
     if g_max > 0:
         gt_ids_pad = torch.full((batch_size * length, g_max), -1, dtype=torch.long, device=device)
@@ -1147,7 +1152,7 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
         gt_ids_pad = torch.empty((batch_size * length, 0), dtype=torch.long, device=device)
         gt_boxes_pad = torch.empty((batch_size * length, 0, 4), dtype=torch.float32, device=device)
 
-    frame_chunk_cfg = config.get("RIDE_PARALLEL_FRAME_CHUNK")
+    frame_chunk_cfg = config.get("PARALLEL_FRAME_CHUNK")
     frame_chunk = max(1, int(frame_chunk_cfg)) if frame_chunk_cfg is not None else max(1, total_streams)
     max_edges = 0.0
     for s0 in range(0, total_streams, frame_chunk):
@@ -1194,7 +1199,6 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
             cat_trk_gt = torch.empty((0,), dtype=torch.long, device=device)
             chunk_trk_streams = torch.empty((0,), dtype=torch.long, device=device)
 
-        # Vectorized forced positive pairs across all streams in this chunk (1 GPU kernel instead of S syncs).
         merged_forced = None
         if not natural_only and d_off > 0 and t_off > 0:
             det_c_t = torch.tensor(det_counts, dtype=torch.long, device=device)
@@ -1222,11 +1226,7 @@ def compute_clip_parallel(model, batch, detector_criterion, criterion, config, e
         )
         max_edges = max(max_edges, float(len(out["pair_indices"])))
 
-        use_batched_crit = not (
-            bool(config.get("RIDE_PM_SINKHORN_LOSS", False))
-            or bool(config.get("RIDE_BIDIR_ASSIGN_LOSS", False))
-            or float(config.get("RIDE_CROWD_ASSOC_WEIGHT", 1.0)) > 1.0
-        )
+        use_batched_crit = float(config.get("CROWD_ASSOC_WEIGHT", 1.0)) <= 1.0
         if use_batched_crit:
             if t_off > 0 and g_max > 0:
                 bt_idx = (chunk_trk_streams // (num_groups * length)) * length + (chunk_trk_streams % length)

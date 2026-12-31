@@ -1,4 +1,4 @@
 # P1-1 (DanceTrack): Remove sparse detection-conditioned L2 Pair-History Cross-Attention.
 SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_dt_e1_3ep.yaml
-RIDE_PAIR_HISTORY_CROSS_ATTN: false
+PAIR_HISTORY_CROSS_ATTN: false
 OUTPUTS_DIR: ./outputs/stratamot/p1_dt_no_pair_hist

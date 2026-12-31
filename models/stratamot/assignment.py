@@ -7,7 +7,7 @@ from scipy.optimize import linear_sum_assignment
 
 class StructuredAssignment:
     def __init__(self, min_birth_score=0.0, *, bootstrap_empty=False, dual_softmax=False, reject_bias=0.0,
-                 strict_birth=False, protocol="hungarian", id_thresh=0.2):
+                 strict_birth=True, protocol="object-max", id_thresh=0.2):
         if not 0 <= min_birth_score <= 1:
             raise ValueError('min_birth_score must be a probability')
         if protocol not in ("hungarian", "object-max"):
@@ -89,10 +89,10 @@ class StructuredAssignment:
         if self.bootstrap_empty and m == 0 and det_scores is not None and not use_birth.any():
             use_birth = available_birth
 
-        unmatched = np.where(use_birth, birth_np, reject_np)
         if self.protocol == "object-max":
-            matches_np, unmatched_rows, miss_cols = self._object_max(assoc_np, unmatched)
+            matches_np, unmatched_rows, miss_cols = self._object_max(assoc_np, birth_np, reject_np, available_birth)
         else:
+            unmatched = np.where(use_birth, birth_np, reject_np)
             matches_np, unmatched_rows, miss_cols = self._hungarian(assoc_np, unmatched, miss_np)
         birth_rows = unmatched_rows[use_birth[unmatched_rows]]
         reject_rows = unmatched_rows[~use_birth[unmatched_rows]]
@@ -106,14 +106,18 @@ class StructuredAssignment:
             '_births_list': birth_arr.tolist(),
         }
 
-    def _object_max(self, assoc, unmatched):
-        """MOTIP-style comparison on dynamic tracks plus one unmatched alternative.
+    def _object_max(self, assoc, birth, reject, available_birth):
+        """MOTIP-style row probability decoding aligned with the (M + 2) training CE [assoc, birth, reject].
 
-        The ID threshold guards a row probability. Duplicate claims go to the
-        highest confidence, with earlier detections winning exact ties.
+        Eligible rows keep both birth and reject slots in the softmax denominator (matching
+        StrataMOTCriterion with BIRTH_ALIGN_SCORE=True); ineligible rows mask birth to -inf.
+        Duplicate track claims go to the highest confidence, with earlier detections winning exact ties.
         """
         n, m = assoc.shape
-        probs = softmax(np.column_stack((assoc, unmatched)), axis=1)
+        if n == 0:
+            return np.empty((0, 2), dtype=np.int64), np.empty((0,), dtype=np.int64), np.arange(m, dtype=np.int64)
+        b_eff = np.where(available_birth, birth, -np.inf)
+        probs = softmax(np.column_stack((assoc, b_eff, reject)), axis=1)
         choices = probs.argmax(axis=1)
         scores = probs[np.arange(n), choices]
         winners = np.full(m, -1, dtype=np.int64)

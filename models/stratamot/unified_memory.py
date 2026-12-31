@@ -14,14 +14,6 @@ from .track_updater import TrackUpdater
 class UnifiedIdentityMemory:
     """Single-lifecycle identity memory unifying L1 (fast GRU slot), L2 (window + clean anchor),
     and L3 (position-invariant pure-visual dormant bank).
-
-    External callers interact through two causal operations per frame:
-      - ``read(current_time, device=..., dtype=...)``: packs active L1+L2 track tensors.
-      - ``write(model, outputs, det_features, det_boxes, det_scores, current_time, ...)``:
-        runs one-to-one assignment, updates active L1+L2 states, distills clean pure-visual
-        prototypes, evicts stale spatio-temporal caches into the Dormant store beyond
-        ``max_age``, reactivates birth detections via pure-visual matching, and prunes
-        expired dormant slots.
     """
 
     def __init__(
@@ -31,11 +23,11 @@ class UnifiedIdentityMemory:
         max_age: float = 30,
         *,
         min_birth_score: float = 0.6,
-        strict_birth: bool = False,
-        protocol: str = "hungarian",
+        strict_birth: bool = True,
+        protocol: str = "object-max",
         id_thresh: float = 0.2,
         bootstrap_empty: bool = False,
-        velocity_ema: float = 1.0,
+        velocity_ema: float = 0.6,
         reid_ema_min: float = 0.01,
         dual_softmax: bool = False,
         velocity_jump_gate: bool = False,
@@ -54,7 +46,9 @@ class UnifiedIdentityMemory:
         )
         self.updater = TrackUpdater(
             min_birth_score=min_birth_score,
-            strict_birth=strict_birth, protocol=protocol, id_thresh=id_thresh,
+            strict_birth=strict_birth,
+            protocol=protocol,
+            id_thresh=id_thresh,
             bootstrap_empty=bootstrap_empty,
             velocity_ema=velocity_ema,
             reid_ema_min=reid_ema_min,
@@ -65,11 +59,13 @@ class UnifiedIdentityMemory:
 
     @staticmethod
     def pure_visual_dormant_defaults() -> dict:
-        """M1 verified pure-visual L3 defaults (zero spatial/anchor poisoning)."""
+        """Frozen P0 pure-visual L3 defaults (zero spatial/anchor poisoning)."""
         return {
             "aux_weight": 0.0,
+            "spatial_vel": 0.0,
             "spatial_penalty": 0.0,
             "restore_anchor": False,
+            "restore_query_alpha": 0.0,
         }
 
     @classmethod
@@ -84,20 +80,20 @@ class UnifiedIdentityMemory:
         reject_bias: float | None = None,
     ) -> "UnifiedIdentityMemory":
         return cls(
-            hidden_dim=int(cfg.get("RIDE_DIM", 256)),
+            hidden_dim=int(cfg.get("DETR_HIDDEN_DIM", cfg.get("FEATURE_DIM", 256))),
             history_length=resolve_history_length(cfg),
             max_age=active_max_age(cfg),
-            strict_birth=bool(cfg.get("RIDE_MOTIP_PROTOCOL", False)),
+            strict_birth=bool(cfg.get("MOTIP_PROTOCOL", True)),
             protocol=resolve_assignment_protocol(cfg),
             id_thresh=float(cfg.get("ID_THRESH", 0.2)),
             min_birth_score=float(cfg.get("NEWBORN_THRESH", 0.6)),
-            bootstrap_empty=bool(cfg.get("RIDE_BOOTSTRAP_EMPTY", False)),
-            velocity_ema=float(cfg.get("RIDE_VELOCITY_EMA", 1.0)) if velocity_ema is None else float(velocity_ema),
-            dual_softmax=bool(dual_softmax or cfg.get("RIDE_DUAL_SOFTMAX", False)),
-            velocity_jump_gate=bool(velocity_jump_gate or cfg.get("RIDE_VELOCITY_JUMP_GATE", False)),
-            reject_bias=float(cfg.get("RIDE_REJECT_BIAS", 0.0)) if reject_bias is None else float(reject_bias),
-            anchor_grace_frames=float(cfg.get("RIDE_ANCHOR_GRACE_FRAMES", 0.0)),
-            anchor_halflife=float(cfg.get("RIDE_ANCHOR_HALFLIFE", 0.0)),
+            bootstrap_empty=bool(cfg.get("BOOTSTRAP_EMPTY", False)),
+            velocity_ema=float(cfg.get("VELOCITY_EMA", 0.6)) if velocity_ema is None else float(velocity_ema),
+            dual_softmax=bool(dual_softmax or cfg.get("DUAL_SOFTMAX", False)),
+            velocity_jump_gate=bool(velocity_jump_gate or cfg.get("VELOCITY_JUMP_GATE", False)),
+            reject_bias=float(cfg.get("REJECT_BIAS", 0.0)) if reject_bias is None else float(reject_bias),
+            anchor_grace_frames=float(cfg.get("ANCHOR_GRACE_FRAMES", 0.0)),
+            anchor_halflife=float(cfg.get("ANCHOR_HALFLIFE", 0.0)),
             dormant_bank=dormant_bank,
         )
 

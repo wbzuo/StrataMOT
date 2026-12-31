@@ -1,6 +1,6 @@
 # P0 Reference: StrataMOT BFT 3-epoch Stage A (pure parallel, 3+0).
 SUPER_CONFIG_PATH: ./configs/stratamot/bft.yaml
 EPOCHS: 3
-RIDE_TRAIN_MODE: parallel
-RIDE_PARALLEL_EPOCHS: 3
+TRAIN_MODE: parallel
+PARALLEL_EPOCHS: 3
 OUTPUTS_DIR: ./outputs/stratamot/p0_bft_e1_stageA_3ep

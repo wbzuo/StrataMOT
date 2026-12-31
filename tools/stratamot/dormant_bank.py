@@ -37,7 +37,7 @@ def add_dormant_arguments(parser):
 def resolve_dormant_parameters(config, args=None):
     parameters = {}
     for name, default in _DEFAULTS.items():
-        key = "RIDE_DORMANT_" + _CONFIG_SUFFIX.get(name, name.upper())
+        key = "DORMANT_" + _CONFIG_SUFFIX.get(name, name.upper())
         value = getattr(args, name, None)
         value = config.get(key, default) if value is None else value
         parameters[name] = type(default)(value)
@@ -50,15 +50,17 @@ def resolve_dormant_parameters(config, args=None):
 
 
 def build_dormant_bank(config, args=None):
+    """Build L3 bank consistently across eval.py and evaluate.py; missing DORMANT_ENABLED defaults to False."""
     cli_enabled = getattr(args, "dormant_enabled", None) if args is not None else None
     if cli_enabled is False:
         return None
     if cli_enabled is None:
-        if args is None:
-            if not config.get("RIDE_DORMANT_ENABLED", False):
-                return None
-        elif "RIDE_DORMANT_ENABLED" in config and not bool(config["RIDE_DORMANT_ENABLED"]):
-            has_cli_override = any(getattr(args, name, None) is not None for name in _DEFAULTS)
+        cfg_enabled = bool(config.get("DORMANT_ENABLED", False))
+        if not cfg_enabled:
+            has_cli_override = (
+                args is not None
+                and any(getattr(args, name, None) is not None for name in _DEFAULTS)
+            )
             if not has_cli_override:
                 return None
     parameters = resolve_dormant_parameters(config, args)

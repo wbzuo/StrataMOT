@@ -48,70 +48,16 @@ def _relative_trajectory_features(boxes, times, masks, current_time, *, last_idx
     return torch.cat((rel_offset, vel, acc, delta_t), dim=-1).masked_fill(masks[..., None], 0.0)
 
 
-class TalkingHeadAttn(nn.Module):
-    """Intra-track slot self-attention with Talking-Heads mixing and strict padding mask."""
-
-    def __init__(self, dim, num_heads=8, use_talking_heads=True, dropout=0.0):
-        super().__init__()
-        if dim % num_heads:
-            raise ValueError("dim must be divisible by num_heads")
-        self.num_heads = int(num_heads)
-        self.use_talking_heads = bool(use_talking_heads)
-        self.scale = (dim // self.num_heads) ** -0.5
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.proj = nn.Linear(dim, dim)
-        self.drop = nn.Dropout(float(dropout))
-        if self.use_talking_heads:
-            self.proj_l = nn.Linear(self.num_heads, self.num_heads, bias=False)
-            self.proj_w = nn.Linear(self.num_heads, self.num_heads, bias=False)
-            nn.init.eye_(self.proj_l.weight)
-            nn.init.eye_(self.proj_w.weight)
-        else:
-            self.proj_l = self.proj_w = None
-
-    def forward(self, x, key_padding_mask=None):
-        b, n, c = x.shape
-        qkv = self.qkv(x).reshape(b, n, 3, self.num_heads, c // self.num_heads).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0] * self.scale, qkv[1], qkv[2]
-        attn = q.float() @ k.float().transpose(-2, -1)
-        if self.use_talking_heads:
-            attn = torch.nn.functional.linear(
-                attn.permute(0, 2, 3, 1), self.proj_l.weight.float()
-            ).permute(0, 3, 1, 2)
-        if key_padding_mask is not None:
-            valid_k = ~key_padding_mask
-            all_masked = ~valid_k.any(dim=-1, keepdim=True)
-            first_col = torch.arange(n, device=x.device)[None, :] == 0
-            safe_pad = key_padding_mask & ~(all_masked & first_col)
-            attn = attn.masked_fill(safe_pad[:, None, None, :], -torch.inf)
-        attn = attn.softmax(dim=-1)
-        if key_padding_mask is not None:
-            valid_mask = (~key_padding_mask)[:, None, None, :].float()
-            attn = attn * valid_mask
-        if self.use_talking_heads:
-            attn = torch.nn.functional.linear(
-                attn.permute(0, 2, 3, 1), self.proj_w.weight.float()
-            ).permute(0, 3, 1, 2)
-            if key_padding_mask is not None:
-                attn = attn * valid_mask
-        out = self.drop(self.proj((attn @ v.float()).transpose(1, 2).reshape(b, n, c).to(x.dtype)))
-        if key_padding_mask is not None:
-            out = out.masked_fill(key_padding_mask[..., None], 0.0)
-        return out
-
-
 class TrackTemporalEncoder(nn.Module):
     def __init__(self, hidden_dim=256, num_heads=8, num_layers=2, *,
-                 use_geom=False, geom_keys_only=False, use_read_quality=False, use_clean_anchor=False,
-                 use_slot_attn=False, use_talking_heads=True, dropout=0.0,
-                 ffn_dim=0):
+                 use_geom=True, geom_keys_only=True, use_read_quality=True, use_clean_anchor=True,
+                 dropout=0.0, ffn_dim=1024):
         super().__init__()
         self.num_heads = int(num_heads)
         self.use_geom = bool(use_geom)
         self.geom_keys_only = bool(geom_keys_only)
         self.use_read_quality = bool(use_read_quality)
         self.use_clean_anchor = bool(use_clean_anchor)
-        self.use_slot_attn = bool(use_slot_attn)
         self.ffn_dim = int(ffn_dim)
         if self.ffn_dim < 0:
             raise ValueError("ffn_dim must be non-negative")
@@ -130,16 +76,6 @@ class TrackTemporalEncoder(nn.Module):
             self.quality_bias = nn.Linear(QUALITY_DIM, self.num_heads)
             nn.init.zeros_(self.quality_bias.weight)
             nn.init.zeros_(self.quality_bias.bias)
-        if self.use_slot_attn:
-            self.slot_norm1 = nn.LayerNorm(hidden_dim)
-            self.slot_attn = TalkingHeadAttn(
-                hidden_dim, num_heads=self.num_heads, use_talking_heads=use_talking_heads, dropout=dropout
-            )
-            self.slot_norm2 = nn.LayerNorm(hidden_dim)
-            self.slot_bias_head = nn.Linear(hidden_dim, self.num_heads)
-            nn.init.zeros_(self.slot_bias_head.weight)
-            nn.init.zeros_(self.slot_bias_head.bias)
-        # Placed last with zero RNG draw when ffn_dim == 0 to preserve baseline initializations.
         if self.ffn_dim > 0:
             self.ffns = nn.ModuleList()
             self.ffn_norms = nn.ModuleList()
@@ -232,12 +168,6 @@ class TrackTemporalEncoder(nn.Module):
             if q_in.shape[-1] < QUALITY_DIM:
                 q_in = torch.nn.functional.pad(q_in, (0, QUALITY_DIM - q_in.shape[-1]))
             bias = self.quality_bias(q_in[..., :QUALITY_DIM])
-
-        if self.use_slot_attn:
-            slot_in = self.slot_norm1(keys).masked_fill(safe_masks[..., None], 0)
-            slot_ctx = self.slot_norm2(keys + self.slot_attn(slot_in, key_padding_mask=safe_masks))
-            slot_delta = self.slot_bias_head(slot_ctx)
-            bias = slot_delta if bias is None else (bias + slot_delta)
 
         if bias is not None:
             bias = bias.clamp(-6.0, 2.0).permute(0, 2, 1)

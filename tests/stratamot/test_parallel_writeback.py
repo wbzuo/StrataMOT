@@ -20,7 +20,7 @@ def test_batched_assignment_isolated_streams(device):
         streams.append((dict(assoc_logits=assoc, birth_logits=torch.randn(n, device=device),
                              miss_logits=torch.randn(m, device=device)), torch.rand(n, device=device)))
     for dual in (False, True):
-        solver = StructuredAssignment(0.5, dual_softmax=dual, bootstrap_empty=True)
+        solver = StructuredAssignment(0.5, dual_softmax=dual, bootstrap_empty=True, protocol="hungarian")
         expected = [solver(out, scores) for out, scores in streams]
         torch.testing.assert_close(solver.batch(streams), expected, rtol=0, atol=0)
 

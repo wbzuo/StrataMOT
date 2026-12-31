@@ -65,7 +65,7 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH=. pytest -q tests/stratamot/
 
 | 编号 | 实验名 | 配置文件 | 训练轮数 | 预计 8×4090 耗时 | 核心验证问题 |
 |---|---|---|---:|---:|---|
-| **P0-1** | `BFT Object-Max no-L3` | `configs/stratamot/bft_object_max.yaml` | 仅评测 | `~2 min` | 闭合 `E1 ep2` 同权重 `Hungarian/ObjMax × P0/no-L3` 2×2 表 |
+| **P0-1** | `BFT Hungarian no-L3` | `configs/stratamot/bft_hungarian.yaml` | 仅评测 | `~2 min` | 闭合同权重 `Object-Max/Hungarian × P0/no-L3` 2×2 表 |
 | **P0-2** | `BFT E0 (官方 MOTIP 3ep)` | `configs/stratamot/experiments/p0_bft_e0_official_motip_3ep.yaml` | 3ep | `~1.8 h` | 建立严格同 3ep 预算的官方基线锚点 |
 | **P0-3** | `BFT E8 (严格 2+1 Hybrid)` | `configs/stratamot/experiments/p0_bft_e8_hybrid_2plus1.yaml` | 续训 1ep（或从头 3ep） | `~0.8 h` (续训) / `~2.2 h` | 零混杂验证 Stage B 闭环微调 + 自保护写回门的净收益 |
 | **P0-4** | `DanceTrack E1 (3ep)` | `configs/stratamot/experiments/p0_dt_e1_3ep.yaml` | 3ep | `~4.0 h` | 验证跨库泛化（对比旧 G1B 8ep `62.967` 与官方 MOTIP `64.164`）并监控 `DetA` |
@@ -74,12 +74,12 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH=. pytest -q tests/stratamot/
 
 ### P0 精确执行命令
 
-#### P0-1：补跑 `BFT Object-Max no-L3`（仅评测，用已有 `E1 epoch_2_checkpoint.pth`）
+#### P0-1：补跑 `BFT Hungarian` 对照（仅评测；主配置默认已继承官方 `object-max`）
 ```bash
 python tools/stratamot/eval.py \
-  --config-path configs/stratamot/bft_object_max.yaml \
+  --config-path configs/stratamot/bft_hungarian.yaml \
   --checkpoint /path/to/e1/epoch_2_checkpoint.pth \
-  --output-dir ./outputs/stratamot/p0_bft_e1_objmax_noL3 \
+  --output-dir ./outputs/stratamot/p0_bft_e1_hungarian_noL3 \
   --split val --gpus 0,1,2,3,4,5,6,7 --no-dormant
 ```
 
@@ -177,7 +177,7 @@ python tools/stratamot/grad_probe.py \
 | **P1-2a** | `-Node Self-Attn` (BFT) | `configs/stratamot/experiments/p1_bft_no_node_self_attn.yaml` | `E1` | 验证同帧 Det-Det/Track-Track 自注意价值 |
 | **P1-2b** | `-Node Self-Attn` (DT) | `configs/stratamot/experiments/p1_dt_no_node_self_attn.yaml` | `DT-E1` | 验证拥挤场景竞争消歧价值 |
 | **P1-3a** | `-Clean Residual Write Gate` (BFT 2+1) | `configs/stratamot/experiments/p1_bft_no_clean_gate.yaml` | `E8` | 验证有梯度自保护写回门 |
-| **P1-3b** | `-Clean Residual Write Gate` (DT 2+1) | `configs/stratamot/experiments/p1_dt_no_clean_gate.yaml` | `DT 2+1` | 验证拥挤错换防护 |
+| **P1-3b** | `-Clean Residual Write Gate` (DT 2+1) | `configs/stratamot/experiments/p1_dt_no_clean_gate.yaml` | `p0_dt_e8_hybrid_2plus1.yaml` | 验证拥挤错换防护 |
 
 > **精简准则**：若某新增模块在 BFT 和 DanceTrack 两库均无明确正增益（如 ΔHOTA ≤ 0 且无 AssA/IDSW 改善），**果断从最终冻结配置中关闭**，以更小参数量进入 P2 满轮训练！
 
@@ -228,7 +228,7 @@ accelerate launch --multi_gpu --num_processes 8 --num_machines 1 \
   --mixed_precision no --dynamo_backend no --main_process_port 29720 \
   tools/stratamot/train.py --config-path configs/stratamot/dancetrack.yaml
 
-# 1) 同权重 Val 评测：P0 vs no-L3 vs Object-Max（零重训直接出表）
+# 1) 同权重 Val 评测：P0 vs no-L3 vs Hungarian（主配置默认继承官方 object-max，零重训直接出表）
 python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
   --checkpoint ./outputs/stratamot/dancetrack_hybrid_10ep/epoch_9_checkpoint.pth \
   --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_p0 \
@@ -239,9 +239,9 @@ python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
   --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_noL3 \
   --split val --gpus 0,1,2,3,4,5,6,7 --no-dormant
 
-python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack_object_max.yaml \
+python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack_hungarian.yaml \
   --checkpoint ./outputs/stratamot/dancetrack_hybrid_10ep/epoch_9_checkpoint.pth \
-  --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_objmax_p0 \
+  --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_hungarian_p0 \
   --split val --gpus 0,1,2,3,4,5,6,7 --dormant
 
 # 2) Val 冻结确认后，生成 Test 提交压缩包（仅此一次）
@@ -258,18 +258,18 @@ python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
 
 | 消融项 | 单变量开关覆写 | 对应论文表格 |
 |---|---|---|
-| `w/o L1 Recurrent Memory` | `RIDE_RECURSIVE_QUERY: false` | Table 2 |
-| `w/o L2 Temporal Reader` | `RIDE_USE_HISTORY: false` | Table 2 |
+| `w/o L1 Recurrent Memory` | `RECURSIVE_QUERY: false` | Table 2 |
+| `w/o L2 Temporal Reader` | `USE_HISTORY: false` | Table 2 |
 | `w/o L3 Dormant Recovery` | 同权重 `--no-dormant`（**零重训**） | Table 2 & 5 |
-| `w/o Clean Anchor` | `RIDE_MEMORY_CLEAN_ANCHOR: false` | Table 3 |
-| `w/o Geom Keys Only` | `RIDE_MEMORY_GEOM_KEYS_ONLY: false` | Table 3 |
-| `w/o Grace Anchor Refresh` | `RIDE_ANCHOR_GRACE_FRAMES: 0.0, RIDE_ANCHOR_HALFLIFE: 0.0` | Table 3 (DT) |
-| `w/o Adaptive Motion` | `RIDE_USE_MOTION: false`（及对照 `RIDE_MOTION_DAMPING: none`） | Table 2 |
-| `w/o Competition Head` | `RIDE_URAD_COMP_HEAD: false` | Table 2 |
-| `w/o Hungarian (Object-Max)` | 同权重 `*_object_max.yaml`（**零重训**） | Table 2 |
-| `w/o Stage B Closed-Loop` | `RIDE_TRAIN_MODE: parallel`（全周期纯并行） | Table 2 & 4 |
-| `w/o Orth-QSC` | `RIDE_QUERY_SUPCON_WEIGHT: 0.0` | Table 4 |
-| `Online Appearance Fusion` | `RIDE_USE_PAIR_REID: true`（证明外观必须与在线关联物理隔离） | Table 3 |
+| `w/o Clean Anchor` | `MEMORY_CLEAN_ANCHOR: false` | Table 3 |
+| `w/o Geom Keys Only` | `MEMORY_GEOM_KEYS_ONLY: false` | Table 3 |
+| `w/o Grace Anchor Refresh` | `ANCHOR_GRACE_FRAMES: 0.0, ANCHOR_HALFLIFE: 0.0` | Table 3 (DT) |
+| `w/o Adaptive Motion` | `USE_MOTION: false`（及对照 `MOTION_DAMPING: none`） | Table 2 |
+| `w/o Competition Head` | `COMP_HEAD: false` | Table 2 |
+| `w/o Object-Max (Hungarian)` | 同权重 `*_hungarian.yaml`（**零重训**） | Table 2 |
+| `w/o Stage B Closed-Loop` | `TRAIN_MODE: parallel`（全周期纯并行） | Table 2 & 4 |
+| `w/o Orth-QSC` | `QUERY_SUPCON_WEIGHT: 0.0` | Table 4 |
+| `Online Appearance Fusion` | `USE_PAIR_REID: true, TRAIN_MODE: sequential`（证明外观必须与在线关联物理隔离） | Table 3 |
 
 ---
 

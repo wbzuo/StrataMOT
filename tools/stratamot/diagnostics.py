@@ -66,7 +66,7 @@ def identity_diagnostics(outputs, det_ids, track_gt_ids, det_scores=None, min_bi
         mask = _bidirectional_mask(coarse,k)
         result[f'candidate_recalled_{k}'] = mask[rows,target[rows]].sum().float()
     config = config or {}
-    strict = bool(config.get("RIDE_MOTIP_PROTOCOL", False))
+    strict = bool(config.get("MOTIP_PROTOCOL", True))
     natural = outputs.get('natural_candidate_mask', torch.isfinite(assoc)).to(device=device, dtype=torch.bool)
     if natural.shape != coarse.shape:
         raise ValueError('Natural candidate mask must align with association scores')

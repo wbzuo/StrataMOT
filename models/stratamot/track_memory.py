@@ -9,12 +9,12 @@ QUALITY_DIM = 7
 def active_max_age(config):
     """MOTIP retains T-1 preceding frames. The dormant horizon still uses T."""
     tolerance = float(config.get("MISS_TOLERANCE", 30))
-    return tolerance - 1 if config.get("RIDE_MOTIP_PROTOCOL", False) else tolerance
+    return tolerance - 1 if config.get("MOTIP_PROTOCOL", True) else tolerance
 
 
 def resolve_history_length(config, default=29):
     """Resolve L2 history window length; inherits active_max_age(config) when MISS_TOLERANCE is set."""
-    explicit = config.get("RIDE_HISTORY_LENGTH")
+    explicit = config.get("HISTORY_LENGTH")
     if explicit is not None:
         return int(explicit)
     if config.get("MISS_TOLERANCE") is not None:
@@ -22,11 +22,8 @@ def resolve_history_length(config, default=29):
     return None if default is None else int(default)
 
 
-def resolve_assignment_protocol(config, default="hungarian"):
-    """Resolve assignment protocol; prefers RIDE_ASSIGNMENT_PROTOCOL, else official ASSIGNMENT_PROTOCOL."""
-    val = config.get("RIDE_ASSIGNMENT_PROTOCOL")
-    if val is not None:
-        return str(val)
+def resolve_assignment_protocol(config, default="object-max"):
+    """Resolve assignment protocol directly from official ASSIGNMENT_PROTOCOL."""
     val = config.get("ASSIGNMENT_PROTOCOL")
     if val is not None:
         return str(val)
@@ -221,7 +218,7 @@ def append_observations(records, features, boxes, timestamp, qualities, history_
         return buf
 
     history = push([r._buf_features for r in records], features)
-    geometry = push([r._buf_boxes for r in records], boxes.float() if newborn else boxes.detach().float())
+    geometry = push([r._buf_boxes for r in records], boxes.detach().float())
     times = push([r._buf_times for r in records], boxes.new_full((n,), timestamp, dtype=torch.float32))
     quality = push([r._buf_qualities for r in records], q)
     for i, r in enumerate(records):

@@ -1,4 +1,4 @@
 # P1-1 (BFT): Remove sparse detection-conditioned L2 Pair-History Cross-Attention.
 SUPER_CONFIG_PATH: ./configs/stratamot/experiments/p0_bft_e1_stageA_3ep.yaml
-RIDE_PAIR_HISTORY_CROSS_ATTN: false
+PAIR_HISTORY_CROSS_ATTN: false
 OUTPUTS_DIR: ./outputs/stratamot/p1_bft_no_pair_hist

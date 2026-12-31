@@ -1,70 +1,69 @@
-"""Write only accepted real observations after the current frame is decoded."""
+"""Causal memory writeback from accepted detections and one-to-one assignments."""
 import torch
 import torch.nn.functional as F
+
 from .appearance import pairwise_box_iou
 from .assignment import StructuredAssignment
 from .track_memory import TrackRecord, append_observations
 
 
-def _batch_edge_margins(assoc_logits, birth_logits, match_j, match_i,
-                        det_scores=None, min_birth_score=0.0, *, validated=False, strict_birth=False):
-    """Vectorized GPU computation of tanh-scaled row/col margins for matched pairs."""
-    k = len(match_j)
-    device = match_j.device
+def _batch_edge_margins(assoc_logits, birth_logits, mj, mi, *, det_scores=None,
+                        min_birth_score=0.0, validated=False, strict_birth=True):
+    """Vectorized [K] (row_margin, col_margin) in [0, 1] for matched pairs (mj, mi)."""
+    k = len(mj)
+    device = mj.device
     if k == 0 or assoc_logits is None:
-        return torch.zeros(k, dtype=torch.float32, device=device), torch.zeros(k, dtype=torch.float32, device=device)
+        z = torch.zeros(k, dtype=torch.float32, device=device)
+        return z, z
     n, m = assoc_logits.shape
-    if not validated:
-        valid = (match_j < n) & (match_i < m)
-        if not valid.all():
-            return torch.zeros(k, dtype=torch.float32, device=device), torch.zeros(k, dtype=torch.float32, device=device)
-
-    scores = assoc_logits[match_j, match_i]
-    finite_scores = torch.isfinite(scores)
-
-    rows = assoc_logits[match_j].clone()
-    rows[torch.arange(k, device=device), match_i] = -torch.inf
-    alt_row = rows.amax(dim=1)
-    alt_row = torch.where(torch.isfinite(alt_row), alt_row, torch.zeros_like(alt_row))
+    if not validated and not bool(((mj >= 0) & (mj < n) & (mi >= 0) & (mi < m)).all()):
+        z = torch.zeros(k, dtype=torch.float32, device=device)
+        return z, z
+    edge = assoc_logits[mj, mi]
+    neg_inf = torch.tensor(-float("inf"), dtype=torch.float32, device=device)
+    rows = assoc_logits[mj].clone()
+    rows[torch.arange(k, device=device), mi] = neg_inf
+    row_max = rows.amax(dim=1)
     if birth_logits is not None and len(birth_logits) == n:
-        b = birth_logits[match_j]
-        b = torch.where(torch.isfinite(b), b, torch.zeros_like(b))
-        # Match StructuredAssignment: detections below min_birth_score cannot birth (compete only with reject=0).
-        if det_scores is not None and len(det_scores) == n and float(min_birth_score) > 0.0:
-            ds = det_scores.detach().to(device=device, dtype=torch.float32)[match_j]
-            eligible = ds > min_birth_score if strict_birth else ds >= min_birth_score
-            b = torch.where(eligible, b, torch.zeros_like(b))
-        alt_row = torch.maximum(alt_row, b)
-    alt_row = alt_row.clamp_min(0.0)
-    row_m = torch.where(finite_scores, torch.tanh((scores - alt_row) * 0.5), torch.zeros_like(scores))
+        if det_scores is not None:
+            eligible = det_scores[mj] > min_birth_score if strict_birth else det_scores[mj] >= min_birth_score
+            b_eff = torch.where(eligible, birth_logits[mj], torch.zeros_like(birth_logits[mj]))
+        else:
+            b_eff = birth_logits[mj]
+        row_max = torch.maximum(row_max, b_eff.clamp_min(0.0))
+    else:
+        row_max = row_max.clamp_min(0.0)
+    row_m = torch.where(torch.isfinite(row_max), torch.tanh((edge - row_max).clamp_min(0.0) / 5.0),
+                        torch.ones(k, dtype=torch.float32, device=device))
 
-    cols = assoc_logits[:, match_i].T.clone()
-    cols[torch.arange(k, device=device), match_j] = -torch.inf
-    alt_col = cols.amax(dim=1)
-    alt_col = torch.where(torch.isfinite(alt_col), alt_col, torch.zeros_like(alt_col))
-    col_m = torch.where(finite_scores, torch.tanh((scores - alt_col) * 0.5), torch.zeros_like(scores))
+    cols = assoc_logits[:, mi].clone()
+    cols[mj, torch.arange(k, device=device)] = neg_inf
+    col_max = cols.amax(dim=0)
+    col_m = torch.where(torch.isfinite(col_max), torch.tanh((edge - col_max).clamp_min(0.0) / 5.0),
+                        torch.ones(k, dtype=torch.float32, device=device))
     return row_m, col_m
 
 
 class TrackUpdater:
-    def __init__(self, min_birth_score=0.6, *, bootstrap_empty=False, velocity_ema=1.0,
-                 reid_ema_min=0.01, dual_softmax=False, velocity_jump_gate=False, reject_bias=0.0,
-                 strict_birth=False, protocol="hungarian", id_thresh=0.2):
-        if not 0 <= min_birth_score <= 1:
-            raise ValueError("min_birth_score must be a probability")
-        if not 0 < velocity_ema <= 1:
+    def __init__(self, min_birth_score=0.6, *, bootstrap_empty=False, velocity_ema=0.6, reid_ema_min=0.01,
+                 dual_softmax=False, velocity_jump_gate=False, reject_bias=0.0, strict_birth=True,
+                 protocol="object-max", id_thresh=0.2):
+        if not 0.0 < velocity_ema <= 1.0:
             raise ValueError("velocity_ema must be in (0, 1]")
+        if not 0.0 < reid_ema_min <= 1.0:
+            raise ValueError("reid_ema_min must be in (0, 1]")
         self.min_birth_score = float(min_birth_score)
-        self.strict_birth = strict_birth
+        self.strict_birth = bool(strict_birth)
         self.velocity_ema = float(velocity_ema)
-        self.velocity_jump_gate = bool(velocity_jump_gate)
         self.reid_ema_min = float(reid_ema_min)
+        self.velocity_jump_gate = bool(velocity_jump_gate)
         self.reject_bias = float(reject_bias)
-        self.assignment = StructuredAssignment(min_birth_score=self.min_birth_score,
-                                               bootstrap_empty=bootstrap_empty,
-                                               dual_softmax=dual_softmax,
-                                               reject_bias=self.reject_bias, strict_birth=strict_birth,
-                                               protocol=protocol, id_thresh=id_thresh)
+        self.assignment = StructuredAssignment(
+            min_birth_score, bootstrap_empty=bootstrap_empty,
+            dual_softmax=dual_softmax,
+            reject_bias=self.reject_bias, strict_birth=strict_birth,
+            protocol=protocol, id_thresh=id_thresh,
+        )
 
     def _matched_velocities(self, records, boxes, gaps, write_alpha, motion_jump):
         """Batch equal scalar updates, preserving first-observation and gated EMA semantics."""
@@ -80,12 +79,11 @@ class TrackUpdater:
             alpha = alphas[k] if self.velocity_ema < 1.0 and len(record.boxes) >= 2 else None
             groups.setdefault((gaps[k], alpha), []).append(k)
 
-        # Scalar division matches the original CUDA arithmetic even for non-unit gaps.
         velocities = [None] * len(records)
         for (gap, alpha), indices in groups.items():
             current = boxes if len(indices) == len(records) else torch.stack([boxes[k] for k in indices])
-            previous = torch.stack([records[k].boxes[-1] for k in indices])
-            velocity = (current - previous) / gap
+            previous = torch.stack([records[k].boxes[-1].detach().float() for k in indices])
+            velocity = (current.detach().float() - previous) / gap
             if alpha is not None:
                 old = torch.stack([records[k].velocity for k in indices])
                 velocity = alpha * velocity + (1.0 - alpha) * old
@@ -150,14 +148,14 @@ class TrackUpdater:
                 assoc_logits is not None
                 and all(0 <= j < assoc_logits.shape[0] and 0 <= i < assoc_logits.shape[1] for j, i in match_pairs)
             )
-            decoupled_l1 = bool(getattr(model, "l1_decoupled_state", False))
+            decoupled_l1 = bool(getattr(model, "l1_decoupled_state", True))
             records = [memory.records[i] for _, i in match_pairs]
+            prev_queries = torch.stack([r.query for r in records]).to(device=device, dtype=det_features.dtype)
+            prev_boxes = torch.stack([r.boxes[-1].detach().float() for r in records]).to(device=device, dtype=torch.float32)
+            prev_vels = torch.stack([r.velocity for r in records]).to(device=device, dtype=torch.float32)
             if decoupled_l1:
                 row_m = torch.zeros(len(match_pairs), dtype=torch.float32, device=device)
                 col_m = torch.zeros(len(match_pairs), dtype=torch.float32, device=device)
-                prev_queries = torch.stack([r.query for r in records]).to(device=device, dtype=det_features.dtype)
-                prev_boxes = torch.stack([r.boxes[-1] for r in records]).to(device=device, dtype=torch.float32)
-                prev_vels = torch.stack([r.velocity for r in records]).to(device=device, dtype=torch.float32)
                 if bool(getattr(model, "use_motion", True)):
                     eff_gap = (
                         model._damped_horizon(gaps_t, prev_queries, prev_vels)
@@ -183,6 +181,7 @@ class TrackUpdater:
                     dist = (det_boxes[mj, :2].detach().float() - pred_b[:, :2]).norm(dim=-1) / pred_h
                     motion_jump = torch.tanh(dist)
                 else:
+                    pred_b = prev_boxes
                     motion_jump = torch.zeros(len(match_pairs), dtype=torch.float32, device=device)
 
             ref_feats = torch.stack([
@@ -209,12 +208,13 @@ class TrackUpdater:
             )
 
             use_clean_gate = bool(getattr(model, "use_clean_residual_gate", False))
+            use_clean_gate_box = bool(getattr(model, "use_clean_gate_box", False))
             write_alpha = None
             l2_write_feats = None
+            write_boxes = matched_boxes
             h_prev = prev_queries if decoupled_l1 else outputs["track_nodes"][mi]
             if use_clean_gate:
-                base_queries = (prev_queries if decoupled_l1 else
-                                torch.stack([r.query for r in records]).to(device=device, dtype=h_prev.dtype))
+                base_queries = prev_queries
                 write_alpha = model.compute_clean_write_gate(q_mat)
                 new_queries = model.update_query(
                     matched_features, matched_boxes, gaps_t, h_prev,
@@ -225,10 +225,11 @@ class TrackUpdater:
                 )
                 alpha_f = write_alpha.to(dtype=det_features.dtype)
                 l2_write_feats = prev_feats + alpha_f * (matched_features - prev_feats)
-            elif getattr(model, "use_memory_gru_gate", False):
-                new_queries = model.update_query(
-                    matched_features, matched_boxes, gaps_t, h_prev, quality=q_mat
-                )
+                if use_clean_gate_box:
+                    pred_b_det = torch.cat((pred_b[:, :2].detach(), pred_b[:, 2:].detach().clamp_min(1e-5)), dim=-1)
+                    b_det = matched_boxes.detach().float()
+                    eff_box = pred_b_det + write_alpha.float() * (b_det - pred_b_det)
+                    write_boxes = torch.cat((eff_box[:, :2], eff_box[:, 2:].clamp_min(1e-5)), dim=-1)
             elif pending_queries is not None and memory.dormant_bank is None:
                 pending_queries.append((records, matched_features, matched_boxes, gaps_t, h_prev))
                 new_queries = None
@@ -237,33 +238,18 @@ class TrackUpdater:
                     matched_features, matched_boxes, gaps_t, h_prev
                 )
 
-            use_roi_rerank = bool(getattr(model, "use_roi_rerank", False))
-            use_legacy_reid = bool(
-                getattr(model, "use_pair_reid", False) or getattr(model, "use_reid_gate_bias", False)
-            )
-            need_online_reid = use_legacy_reid or use_roi_rerank
-            clean_only_reid = use_roi_rerank and not use_legacy_reid
-            m_cfg = getattr(model, "config", {}) or {}
-            clean_score_min = float(m_cfg.get("RIDE_ROI_REID_CLEAN_SCORE_MIN", 0.50))
-            clean_iou_max = float(m_cfg.get("RIDE_ROI_REID_CLEAN_IOU_MAX", 0.30))
+            need_online_reid = bool(getattr(model, "use_pair_reid", False))
             reid_norm = (F.normalize(det_reid[mj].float(), dim=-1)
                          if (det_reid is not None and need_online_reid) else None)
-            clean_match_flags = None
-            if clean_only_reid and reid_norm is not None:
-                clean_match_flags = (
-                    (det_scores[mj].detach().float() >= clean_score_min)
-                    & (max_other_iou[mj].float() <= clean_iou_max)
-                ).cpu().tolist()
             velocities = self._matched_velocities(records, matched_boxes, gaps_list, write_alpha, motion_jump)
             clean_scores = clean_scores.cpu().tolist()
             anchor_grace = float(getattr(memory, "anchor_grace_frames", 0.0))
             anchor_half = float(getattr(memory, "anchor_halflife", 0.0))
             if batch_history:
                 append_observations(records, matched_features if l2_write_feats is None else l2_write_feats,
-                                    matched_boxes, now, q_mat, memory.history_length, clean_scores,
+                                    write_boxes, now, q_mat, memory.history_length, clean_scores,
                                     anchor_grace_frames=anchor_grace, anchor_halflife=anchor_half)
             else:
-                # Single scalar tensor avoids per-track CPU->GPU timestamp copies inside append_obs.
                 now_t = det_boxes.new_tensor(now, dtype=torch.float32)
             for idx_k, (j, _) in enumerate(match_pairs):
                 r = records[idx_k]
@@ -273,10 +259,10 @@ class TrackUpdater:
                 r.last_time = now
                 if not batch_history:
                     obs_feat = l2_write_feats[idx_k] if l2_write_feats is not None else det_features[j]
-                    r.append_obs(obs_feat, det_boxes[j], now, q_mat[idx_k], memory.history_length,
+                    r.append_obs(obs_feat, write_boxes[idx_k], now, q_mat[idx_k], memory.history_length,
                                  cleanliness=clean_scores[idx_k], time_tensor=now_t,
                                  anchor_grace_frames=anchor_grace, anchor_halflife=anchor_half)
-                if reid_norm is not None and (clean_match_flags is None or clean_match_flags[idx_k]):
+                if reid_norm is not None:
                     z = reid_norm[idx_k]
                     if r.reid_proto is None or r.reid_count <= 0:
                         r.reid_proto = z
@@ -317,23 +303,9 @@ class TrackUpdater:
                     * (1.0 - max_other_iou[bj].float()).clamp_min(0.0)
                     * 0.5
                 ).cpu().tolist()
-                use_roi_rerank = bool(getattr(model, "use_roi_rerank", False))
-                use_legacy_reid = bool(
-                    getattr(model, "use_pair_reid", False) or getattr(model, "use_reid_gate_bias", False)
-                )
-                need_online_reid = use_legacy_reid or use_roi_rerank
-                clean_only_reid = use_roi_rerank and not use_legacy_reid
-                m_cfg = getattr(model, "config", {}) or {}
-                clean_score_min = float(m_cfg.get("RIDE_ROI_REID_CLEAN_SCORE_MIN", 0.50))
-                clean_iou_max = float(m_cfg.get("RIDE_ROI_REID_CLEAN_IOU_MAX", 0.30))
+                need_online_reid = bool(getattr(model, "use_pair_reid", False))
                 reid_birth = (F.normalize(det_reid[bj].float(), dim=-1)
                               if (det_reid is not None and need_online_reid) else None)
-                clean_birth_flags = None
-                if clean_only_reid and reid_birth is not None:
-                    clean_birth_flags = (
-                        (det_scores[bj].detach().float() >= clean_score_min)
-                        & (max_other_iou[bj].float() <= clean_iou_max)
-                    ).cpu().tolist()
                 gt_list = None if det_gt_ids is None else (
                     det_gt_ids.detach().cpu().tolist() if isinstance(det_gt_ids, torch.Tensor) else list(det_gt_ids)
                 )
@@ -341,9 +313,8 @@ class TrackUpdater:
                 velocities = det_boxes.new_zeros(len(valid_births), 4)
                 for idx_b, j in enumerate(valid_births):
                     gt_id = -1 if gt_list is None else int(gt_list[j])
-                    keep_proto = reid_birth is not None and (clean_birth_flags is None or clean_birth_flags[idx_b])
-                    reid_proto = reid_birth[idx_b] if keep_proto else None
-                    reid_count = 1 if keep_proto else 0
+                    reid_proto = reid_birth[idx_b] if reid_birth is not None else None
+                    reid_count = 1 if reid_proto is not None else 0
                     r = TrackRecord(
                         memory.next_id, gt_id, init_queries[idx_b], velocities[idx_b], now,
                         reid_proto=reid_proto, reid_count=reid_count, anchor_score=birth_clean[idx_b],
