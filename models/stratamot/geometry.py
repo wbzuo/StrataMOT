@@ -1,13 +1,9 @@
-"""Normalized cxcywh geometry shared by pair and relational representations."""
+"""Normalized cxcywh geometry shared by coarse and fine relational representations."""
 import torch
 
 
 def pair_geometry(a, b):
-    """Broadcast boxes into dx,dy,log-ratios,IoU in at least FP32.
-
-    Features may use autocast, but subtracting nearby corners and multiplying
-    small box sizes must not inherit FP16/BF16 feature precision.
-    """
+    """Broadcast boxes into 6D (dx/wb, dy/hb, log(wa/wb), log(ha/hb), IoU, GIoU) in at least FP32."""
     dtype = torch.promote_types(a.dtype, b.dtype)
     if dtype in (torch.float16, torch.bfloat16):
         dtype = torch.float32
@@ -17,11 +13,12 @@ def pair_geometry(a, b):
     bmin, bmax = b[..., :2] - size_b / 2, b[..., :2] + size_b / 2
     intersection = (torch.minimum(amax, bmax) - torch.maximum(amin, bmin)).clamp_min(0).prod(-1)
     union = size_a.prod(-1) + size_b.prod(-1) - intersection
-    iou = (intersection / union.clamp_min(torch.finfo(dtype).tiny)).clamp(0, 1)
+    tiny = torch.finfo(dtype).tiny
+    iou = (intersection / union.clamp_min(tiny)).clamp(0.0, 1.0)
+    enclosure = (torch.maximum(amax, bmax) - torch.minimum(amin, bmin)).clamp_min(0).prod(-1)
+    giou = (iou - (enclosure - union) / enclosure.clamp_min(tiny)).clamp(-1.0, 1.0)
 
-    # An extrapolated box can nearly collapse. Bound both the normalization
-    # scale and the offsets before they enter trainable association logits.
     scale_a = size_a.clamp_min(1e-3)
     scale_b = size_b.clamp_min(1e-3)
     offsets = ((a[..., :2] - b[..., :2]) / scale_b).clamp(-10.0, 10.0)
-    return torch.cat((offsets, (scale_a / scale_b).log(), iou[..., None]), dim=-1)
+    return torch.cat((offsets, (scale_a / scale_b).log(), iou[..., None], giou[..., None]), dim=-1)

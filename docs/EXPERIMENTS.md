@@ -65,7 +65,7 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH=. pytest -q tests/stratamot/
 
 | 编号 | 实验名 | 配置文件 | 训练轮数 | 预计 8×4090 耗时 | 核心验证问题 |
 |---|---|---|---:|---:|---|
-| **P0-1** | `BFT Hungarian no-L3` | `configs/stratamot/bft_hungarian.yaml` | 仅评测 | `~2 min` | 闭合同权重 `Object-Max/Hungarian × P0/no-L3` 2×2 表 |
+| **P0-1** | `BFT Object-Max / no-L3` | `configs/stratamot/bft.yaml` | 仅评测 | `~2 min` | 同权重 `Hungarian (默认) / Object-Max × P0 / no-L3` 对照表 |
 | **P0-2** | `BFT E0 (官方 MOTIP 3ep)` | `configs/stratamot/experiments/p0_bft_e0_official_motip_3ep.yaml` | 3ep | `~1.8 h` | 建立严格同 3ep 预算的官方基线锚点 |
 | **P0-3** | `BFT E8 (严格 2+1 Hybrid)` | `configs/stratamot/experiments/p0_bft_e8_hybrid_2plus1.yaml` | 续训 1ep（或从头 3ep） | `~0.8 h` (续训) / `~2.2 h` | 零混杂验证 Stage B 闭环微调 + 自保护写回门的净收益 |
 | **P0-4** | `DanceTrack E1 (3ep)` | `configs/stratamot/experiments/p0_dt_e1_3ep.yaml` | 3ep | `~4.0 h` | 验证跨库泛化（对比旧 G1B 8ep `62.967` 与官方 MOTIP `64.164`）并监控 `DetA` |
@@ -74,10 +74,10 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH=. pytest -q tests/stratamot/
 
 ### P0 精确执行命令
 
-#### P0-1：补跑 `BFT Hungarian` 对照（仅评测；主配置默认已继承官方 `object-max`）
+#### P0-1：同权重 `no-L3` 对照评测（主配置默认已启用 `ASSIGNMENT_PROTOCOL: hungarian`）
 ```bash
 python tools/stratamot/eval.py \
-  --config-path configs/stratamot/bft_hungarian.yaml \
+  --config-path configs/stratamot/bft.yaml \
   --checkpoint /path/to/e1/epoch_2_checkpoint.pth \
   --output-dir ./outputs/stratamot/p0_bft_e1_hungarian_noL3 \
   --split val --gpus 0,1,2,3,4,5,6,7 --no-dormant
@@ -183,14 +183,14 @@ python tools/stratamot/grad_probe.py \
 
 ### 3.2 四臂受控轨迹扰动对照（分离遮挡、随机交换与物理重叠交换）
 
-四臂严格保持 `birth_drop=0.15`、`obs_dropout=0.10`、历史构造与监督过滤完全一致，仅变化 `(occ, rand_sw, ov_sw)`：
+四臂严格保持 `birth_drop=0.15`、`obs_dropout=0.0`、历史构造与监督过滤完全一致，仅变化 `(occ, rand_sw, ov_sw)`：
 
 | 臂 | 遮挡 `occ` | 随机交换 `rand_sw` | 重叠交换 `ov_sw` | DanceTrack 配置 | BFT 配置 |
 |---|---:|---:|---:|---|---|
 | **A** | `0.0` | `0.0` | `0.0` | `p1_dt_pert_A_none.yaml` | `p1_bft_pert_A_none.yaml` |
 | **B** | `0.5` | `0.0` | `0.0` | `p1_dt_pert_B_occ.yaml` | `p1_bft_pert_B_occ.yaml` |
 | **C** | `0.5` | `0.5` | `0.0` | `p1_dt_pert_C_occ_randsw.yaml` | `p1_bft_pert_C_occ_randsw.yaml` |
-| **D** | `0.5` | `0.0` | `0.25` | `p1_dt_pert_D_occ_ovsw.yaml` *(即 `DT-E1`)* | `p1_bft_pert_D_occ_ovsw.yaml` *(即 `E1`)* |
+| **D** | `0.5` | `0.0` | `0.25` | `p0_dt_e1_3ep.yaml` *(直接复用 `DT-E1`)* | `p0_bft_e1_stageA_3ep.yaml` *(直接复用 `E1`)* |
 
 > **省算力提示**：Arm D 与 `DT-E1` / `E1` 完全一致，**直接复用，无需重复跑**！因此每库只需多跑 A/B/C 共 3 组。
 
@@ -228,7 +228,7 @@ accelerate launch --multi_gpu --num_processes 8 --num_machines 1 \
   --mixed_precision no --dynamo_backend no --main_process_port 29720 \
   tools/stratamot/train.py --config-path configs/stratamot/dancetrack.yaml
 
-# 1) 同权重 Val 评测：P0 vs no-L3 vs Hungarian（主配置默认继承官方 object-max，零重训直接出表）
+# 1) 同权重 Val 评测：P0 vs no-L3（主配置默认 `hungarian`，零重训直接出表）
 python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
   --checkpoint ./outputs/stratamot/dancetrack_hybrid_10ep/epoch_9_checkpoint.pth \
   --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_p0 \
@@ -238,11 +238,6 @@ python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
   --checkpoint ./outputs/stratamot/dancetrack_hybrid_10ep/epoch_9_checkpoint.pth \
   --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_noL3 \
   --split val --gpus 0,1,2,3,4,5,6,7 --no-dormant
-
-python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack_hungarian.yaml \
-  --checkpoint ./outputs/stratamot/dancetrack_hybrid_10ep/epoch_9_checkpoint.pth \
-  --output-dir ./outputs/stratamot/dancetrack_hybrid_10ep/val_ep9_hungarian_p0 \
-  --split val --gpus 0,1,2,3,4,5,6,7 --dormant
 
 # 2) Val 冻结确认后，生成 Test 提交压缩包（仅此一次）
 python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
@@ -266,10 +261,9 @@ python tools/stratamot/eval.py --config-path configs/stratamot/dancetrack.yaml \
 | `w/o Grace Anchor Refresh` | `ANCHOR_GRACE_FRAMES: 0.0, ANCHOR_HALFLIFE: 0.0` | Table 3 (DT) |
 | `w/o Adaptive Motion` | `USE_MOTION: false`（及对照 `MOTION_DAMPING: none`） | Table 2 |
 | `w/o Competition Head` | `COMP_HEAD: false` | Table 2 |
-| `w/o Object-Max (Hungarian)` | 同权重 `*_hungarian.yaml`（**零重训**） | Table 2 |
+| `w/o Hungarian (Object-Max)` | 同权重 `ASSIGNMENT_PROTOCOL: object-max`（**零重训**） | Table 2 |
 | `w/o Stage B Closed-Loop` | `TRAIN_MODE: parallel`（全周期纯并行） | Table 2 & 4 |
 | `w/o Orth-QSC` | `QUERY_SUPCON_WEIGHT: 0.0` | Table 4 |
-| `Online Appearance Fusion` | `USE_PAIR_REID: true, TRAIN_MODE: sequential`（证明外观必须与在线关联物理隔离） | Table 3 |
 
 ---
 

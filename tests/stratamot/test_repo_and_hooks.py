@@ -17,12 +17,14 @@ class _ToyBackboneBody(nn.Module):
         self.layer1 = nn.Conv2d(3, 8, kernel_size=3, stride=2, padding=1)
         self.layer2 = nn.Conv2d(8, 16, kernel_size=3, stride=2, padding=1)
         self.layer3 = nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1)
+        self.layer4 = nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1)
 
     def forward(self, x):
         c2 = self.layer1(x)
         c3 = self.layer2(c2)
         c4 = self.layer3(c3)
-        return {"0": c3, "1": c4}
+        c5 = self.layer4(c4)
+        return {"0": c3, "1": c4, "2": c5}
 
 
 class _ToyBackbone(nn.Module):
@@ -37,11 +39,11 @@ class _ToyDetector(nn.Module):
     def __init__(self):
         super().__init__()
         self.backbone = nn.ModuleList([_ToyBackbone()])
-        self.proj = nn.Linear(32, 4)
+        self.proj = nn.Linear(64, 4)
 
     def forward(self, samples: NestedTensor):
         feats = self.backbone[0].body(samples.tensors)
-        pooled = feats["1"].mean(dim=(-2, -1))
+        pooled = feats["2"].mean(dim=(-2, -1))
         boxes = self.proj(pooled).sigmoid()[:, None, :]
         logits = pooled[:, :1].unsqueeze(1)
         return {"pred_logits": logits, "pred_boxes": boxes, "outputs": pooled.unsqueeze(1)}
@@ -62,17 +64,20 @@ def test_external_hook_adapter_matches_checkpointed_gradients():
     out_ref = run_detector_with_backbone_feats(det_ref, nt, return_backbone_feats=True)
     out_ckpt = _detr_call(det_ckpt, nt, return_backbone_feats=True, grad_chunk=2)
 
-    assert out_ref["backbone_c2"].requires_grad is False
+    assert "backbone_c2" not in out_ref
     assert out_ref["backbone_c3"].requires_grad is True
     assert out_ref["backbone_c4"].requires_grad is True
+    assert out_ref["backbone_c5"].requires_grad is True
     assert torch.equal(out_ref["valid_hw"], torch.tensor([[28, 32], [32, 24], [32, 32], [32, 32]]))
     assert torch.equal(out_ref["padded_hw"], torch.tensor([[32, 32]] * 4))
 
-    for k in ("pred_logits", "pred_boxes", "backbone_c2", "backbone_c3", "backbone_c4", "valid_hw", "padded_hw"):
+    for k in ("pred_logits", "pred_boxes", "backbone_c3", "backbone_c4", "backbone_c5", "valid_hw", "padded_hw"):
         assert torch.allclose(out_ref[k], out_ckpt[k], atol=1e-6), f"mismatch on {k}"
 
-    loss_ref = out_ref["pred_boxes"].sum() + out_ref["backbone_c3"].square().mean() + out_ref["backbone_c4"].square().mean()
-    loss_ckpt = out_ckpt["pred_boxes"].sum() + out_ckpt["backbone_c3"].square().mean() + out_ckpt["backbone_c4"].square().mean()
+    loss_ref = (out_ref["pred_boxes"].sum() + out_ref["backbone_c3"].square().mean()
+                + out_ref["backbone_c4"].square().mean() + out_ref["backbone_c5"].square().mean())
+    loss_ckpt = (out_ckpt["pred_boxes"].sum() + out_ckpt["backbone_c3"].square().mean()
+                 + out_ckpt["backbone_c4"].square().mean() + out_ckpt["backbone_c5"].square().mean())
     loss_ref.backward()
     loss_ckpt.backward()
 

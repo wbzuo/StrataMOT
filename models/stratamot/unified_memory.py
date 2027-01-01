@@ -24,13 +24,11 @@ class UnifiedIdentityMemory:
         *,
         min_birth_score: float = 0.6,
         strict_birth: bool = True,
-        protocol: str = "object-max",
+        protocol: str = "hungarian",
         id_thresh: float = 0.2,
         bootstrap_empty: bool = False,
         velocity_ema: float = 0.6,
-        reid_ema_min: float = 0.01,
         dual_softmax: bool = False,
-        velocity_jump_gate: bool = False,
         reject_bias: float = 0.0,
         anchor_grace_frames: float = 0.0,
         anchor_halflife: float = 0.0,
@@ -51,22 +49,9 @@ class UnifiedIdentityMemory:
             id_thresh=id_thresh,
             bootstrap_empty=bootstrap_empty,
             velocity_ema=velocity_ema,
-            reid_ema_min=reid_ema_min,
             dual_softmax=dual_softmax,
-            velocity_jump_gate=velocity_jump_gate,
             reject_bias=reject_bias,
         )
-
-    @staticmethod
-    def pure_visual_dormant_defaults() -> dict:
-        """Frozen P0 pure-visual L3 defaults (zero spatial/anchor poisoning)."""
-        return {
-            "aux_weight": 0.0,
-            "spatial_vel": 0.0,
-            "spatial_penalty": 0.0,
-            "restore_anchor": False,
-            "restore_query_alpha": 0.0,
-        }
 
     @classmethod
     def from_config(
@@ -76,7 +61,6 @@ class UnifiedIdentityMemory:
         dormant_bank: DualTimescaleIdentityBank | None = None,
         velocity_ema: float | None = None,
         dual_softmax: bool = False,
-        velocity_jump_gate: bool = False,
         reject_bias: float | None = None,
     ) -> "UnifiedIdentityMemory":
         return cls(
@@ -90,7 +74,6 @@ class UnifiedIdentityMemory:
             bootstrap_empty=bool(cfg.get("BOOTSTRAP_EMPTY", False)),
             velocity_ema=float(cfg.get("VELOCITY_EMA", 0.6)) if velocity_ema is None else float(velocity_ema),
             dual_softmax=bool(dual_softmax or cfg.get("DUAL_SOFTMAX", False)),
-            velocity_jump_gate=bool(velocity_jump_gate or cfg.get("VELOCITY_JUMP_GATE", False)),
             reject_bias=float(cfg.get("REJECT_BIAS", 0.0)) if reject_bias is None else float(reject_bias),
             anchor_grace_frames=float(cfg.get("ANCHOR_GRACE_FRAMES", 0.0)),
             anchor_halflife=float(cfg.get("ANCHOR_HALFLIFE", 0.0)),

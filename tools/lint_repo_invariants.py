@@ -35,6 +35,20 @@ FORBIDDEN_ARTIFACT_EXTS = {".pth", ".pt", ".ckpt", ".onnx", ".log", ".zip", ".ta
 FORBIDDEN_REID_MODULES = {"fastreid", "torchreid", "osnet", "timm", "deep_sort", "strongsort"}
 FORBIDDEN_BN_NAMES = {"BatchNorm1d", "BatchNorm2d", "BatchNorm3d", "SyncBatchNorm", "batch_norm"}
 LEGACY_TOKEN_RE = re.compile(r"\b(RIDE_[A-Z0-9_]+|RIDECriterion|eval_dual_memory|load_ours_state_dict)\b")
+FORBIDDEN_CONFIG_KEYS = (
+    "USE_PAIR_REID",
+    "DORMANT_AUX_WEIGHT",
+    "DORMANT_SPATIAL_VEL",
+    "DORMANT_SPATIAL_PENALTY",
+    "DORMANT_RESTORE_ANCHOR",
+    "DORMANT_RESTORE_QUERY_ALPHA",
+    "DETR_CLIP_BY_GROUP",
+    "VELOCITY_JUMP_GATE",
+    "PARALLEL_USE_OFFICIAL_TRAJ",
+    "CROWD_ASSOC_WEIGHT",
+    "BIRTH_LOGIT_CAP",
+    "BIRTH_CAP_WEIGHT",
+)
 SIBLING_SCRIPT_RE = re.compile(r'Path\(__file__\)\.resolve\(\)\.parent\s*/\s*["\']([^"\']+\.py)["\']')
 OFFICIAL_UNTOUCHED_PATHS = ("models/deformable_detr", "models/motip", "train.py")
 OFFICIAL_BASE_COMMIT = "5130c72"
@@ -137,16 +151,9 @@ def check_config_hygiene(root: Path) -> list[str]:
         split = str(merged.get("INFERENCE_SPLIT", "")).strip().lower()
         if isinstance(epochs, (int, float)) and epochs > 0 and split == "test":
             errors.append(f"[config_hygiene] {rel}: Training config (EPOCHS={epochs}) must not set INFERENCE_SPLIT: test.")
-        if merged.get("DORMANT_ENABLED"):
-            for k, expected in (
-                ("DORMANT_AUX_WEIGHT", 0.0),
-                ("DORMANT_SPATIAL_VEL", 0.0),
-                ("DORMANT_SPATIAL_PENALTY", 0.0),
-                ("DORMANT_RESTORE_ANCHOR", False),
-                ("DORMANT_RESTORE_QUERY_ALPHA", 0.0),
-            ):
-                if merged.get(k) != expected:
-                    errors.append(f"[frozen_p0] {rel}: {k}={merged.get(k)!r}, expected {expected!r}.")
+        for k in FORBIDDEN_CONFIG_KEYS:
+            if k in raw:
+                errors.append(f"[removed_branch_key] {rel}: obsolete key '{k}' must not appear in StrataMOT configs.")
     return errors
 
 

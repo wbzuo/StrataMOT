@@ -12,12 +12,12 @@ def test_batched_history_matches_individual_writes(k, dtype):
     n, dim = 5, 8
     sources = torch.randn(9, n, dim, dtype=dtype, requires_grad=True)
     boxes = torch.rand(9, n, 4)
-    quality = torch.rand(9, n, 7)
+    quality = torch.rand(9, n, tm.QUALITY_DIM)
 
     def replay(batched):
         records = []
         for i in range(n):
-            record = tm.TrackRecord(i, i, torch.zeros(dim), torch.zeros(4), 0.,
+            record = tm.TrackRecord(i, i, torch.zeros(dim), torch.zeros(2), 0.,
                                     [sources[0, i]], [boxes[0, i]], [0.], [quality[0, i]])
             record.init_buffers(k)
             records.append(record)
@@ -46,13 +46,13 @@ def test_batched_history_matches_individual_writes(k, dtype):
 
 
 def test_batched_history_lazy_and_partial_buffers():
-    records = [tm.TrackRecord(i, i, torch.zeros(4), torch.zeros(4), 0) for i in range(3)]
+    records = [tm.TrackRecord(i, i, torch.zeros(4), torch.zeros(2), 0) for i in range(3)]
     for t in range(3):
         n = t + 1
         tm.append_observations(records[:n], torch.ones(n, 4), torch.zeros(n, 4),
-                               t, torch.ones(n, 5), 4, [1.] * n)
+                               t, torch.ones(n, 3), 4, [1.] * n)
     for i, r in enumerate(records):
         assert r._buf_count == 3 - i
-        assert r._buf_qualities[:, 5:].count_nonzero() == 0
+        assert r._buf_qualities[:, 3:].count_nonzero() == 0
         assert r.anchor_time == i
         assert r.anchor_version == 1

@@ -7,7 +7,7 @@ from .appearance import (
 from .assignment import StructuredAssignment, teacher_assignment
 from .detection_adapter import DetectionAdapter, run_detector_with_backbone_feats
 from .dual_memory import DualTimescaleIdentityBank
-from .model import OursTracker, StrataMOT
+from .model import StrataMOT
 from .track_memory import TrackMemory, TrackRecord, last_valid_indices
 from .track_updater import TrackUpdater
 from .unified_memory import UnifiedIdentityMemory
@@ -15,7 +15,6 @@ from .unified_memory import UnifiedIdentityMemory
 __all__ = [
     "DetectionAdapter",
     "DualTimescaleIdentityBank",
-    "OursTracker",
     "PureVisualAppearanceHead",
     "SemanticGatedMultiScaleFusion",
     "StrataMOT",

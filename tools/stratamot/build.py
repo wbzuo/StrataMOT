@@ -8,12 +8,11 @@ def validate_model_config(saved, current):
         "DETR_HIDDEN_DIM", "DETR_NUM_HEADS", "DETR_DIM_FEEDFORWARD", "DETR_DROPOUT",
         "NUM_ID_DECODER_LAYERS", "TEMPORAL_LAYERS", "TEMPORAL_FFN_DIM",
         "DECODER_NODE_HEADS", "DECODER_NODE_FFN_DIM", "DECODER_NODE_SELF_ATTN",
-        "PAIR_HISTORY_CROSS_ATTN", "USE_COARSE_LOGIT_SCALE",
+        "PAIR_HISTORY_CROSS_ATTN", "USE_COARSE_LOGIT_SCALE", "LAYER_SCALE_INIT",
         "TOPK_DET", "TOPK_TRACK", "HISTORY_LENGTH", "DETR_NUM_QUERIES",
         "USE_HISTORY", "USE_MOTION", "MOTION_DAMPING",
-        "RECURSIVE_QUERY", "L1_DECOUPLED_STATE", "CLEAN_RESIDUAL_GATE", "CLEAN_GATE_BOX",
-        "VELOCITY_EMA", "USE_ROI_REID", "USE_PAIR_REID",
-        "ROI_REID_FPN_DIM", "ROI_REID_RES_BLOCKS", "ROI_REID_PROJ_DIM",
+        "RECURSIVE_QUERY", "CLEAN_RESIDUAL_GATE", "CLEAN_GATE_BOX",
+        "VELOCITY_EMA", "USE_ROI_REID", "ROI_REID_FPN_DIM",
         "DET_NODE_SCORE", "MEMORY_GEOM", "MEMORY_GEOM_KEYS_ONLY",
         "MEMORY_READ_QUALITY", "MEMORY_CLEAN_ANCHOR",
         "ANCHOR_GRACE_FRAMES", "ANCHOR_HALFLIFE", "COMP_HEAD",
@@ -26,11 +25,11 @@ def validate_model_config(saved, current):
         DETR_HIDDEN_DIM=256, DETR_NUM_HEADS=8, DETR_DIM_FEEDFORWARD=1024, DETR_DROPOUT=0.0,
         NUM_ID_DECODER_LAYERS=3, TEMPORAL_LAYERS=2,
         DECODER_NODE_SELF_ATTN=True, PAIR_HISTORY_CROSS_ATTN=True, USE_COARSE_LOGIT_SCALE=True,
+        LAYER_SCALE_INIT=0.1,
         TOPK_DET=16, TOPK_TRACK=16,
         USE_HISTORY=True, USE_MOTION=True, MOTION_DAMPING="adaptive",
-        RECURSIVE_QUERY=True, L1_DECOUPLED_STATE=True, CLEAN_RESIDUAL_GATE=True, CLEAN_GATE_BOX=True,
-        VELOCITY_EMA=0.6, USE_ROI_REID=True, USE_PAIR_REID=False,
-        ROI_REID_FPN_DIM=128, ROI_REID_RES_BLOCKS=0, ROI_REID_PROJ_DIM=0,
+        RECURSIVE_QUERY=True, CLEAN_RESIDUAL_GATE=True, CLEAN_GATE_BOX=True,
+        VELOCITY_EMA=0.6, USE_ROI_REID=True, ROI_REID_FPN_DIM=128,
         DET_NODE_SCORE=True, MEMORY_GEOM=True, MEMORY_GEOM_KEYS_ONLY=True,
         MEMORY_READ_QUALITY=True, MEMORY_CLEAN_ANCHOR=True,
         ANCHOR_GRACE_FRAMES=0.0, ANCHOR_HALFLIFE=0.0, COMP_HEAD=True,
@@ -65,29 +64,6 @@ def load_stratamot_state_dict(model, state_dict, strict=True):
     """Load a StrataMOT state_dict cleanly."""
     clean = {k.replace("._orig_mod.", "."): v for k, v in state_dict.items()}
     return model.load_state_dict(clean, strict=strict)
-
-
-def load_shared_state_dict(model, state_dict):
-    """Copy every tensor present in state_dict whose name and shape match model.state_dict()."""
-    target = model.state_dict()
-    matched = {}
-    skipped_shape = []
-    skipped_extra = []
-    for key, value in state_dict.items():
-        if key not in target:
-            skipped_extra.append(key)
-        elif tuple(value.shape) != tuple(target[key].shape):
-            skipped_shape.append((key, tuple(value.shape), tuple(target[key].shape)))
-        else:
-            matched[key] = value
-    model.load_state_dict(matched, strict=False)
-    fresh_new = [key for key in target if key not in matched]
-    return {
-        "loaded": len(matched),
-        "skipped_shape": skipped_shape,
-        "skipped_extra": skipped_extra,
-        "fresh_new": fresh_new,
-    }
 
 
 def load_config(path):

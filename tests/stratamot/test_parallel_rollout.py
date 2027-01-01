@@ -1,6 +1,5 @@
 """Per-frame decisions, memory and gradient parity for batched rollout."""
 import random
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -63,20 +62,17 @@ def test_closed_loop_grouping_preserves_state_and_gradients(teacher, monkeypatch
                        outputs=features[t]) for t in range(7)}
         matches = {t: _Criterion().matcher(None, annotations) for t in raw}
         batch = dict(images=images, annotations=annotations, metas=metas, _cached_detr=(raw, matches))
-        config = dict(cfg, BATCH_GRU=grouped, BATCH_CONTEXT=grouped, BATCH_HISTORY=grouped)
+        config = dict(cfg, BATCH_CONTEXT=grouped, BATCH_HISTORY=grouped)
         memories = []
-        with patch.object(model, "update_query", wraps=model.update_query) as update:
-            with torch.no_grad():
-                compute_clip(model, batch, _Criterion(), StrataMOTCriterion(cfg), config, memories=memories, stop=4)
-            loss, metrics = compute_clip(model, batch, _Criterion(), StrataMOTCriterion(cfg), config,
-                                         memories=memories, start=4, stop=7)
-            loss.backward()
+        with torch.no_grad():
+            compute_clip(model, batch, _Criterion(), StrataMOTCriterion(cfg), config, memories=memories, stop=4)
+        loss, metrics = compute_clip(model, batch, _Criterion(), StrataMOTCriterion(cfg), config,
+                                     memories=memories, start=4, stop=7)
+        loss.backward()
         state = [(m.track_ids, m.gt_ids, m.as_dict(20)) for m in memories]
         return (loss, metrics, state, features.grad, [p.grad for p in model.parameters()],
-                rng.getstate(), torch.get_rng_state()), update.call_count
+                rng.getstate(), torch.get_rng_state())
 
-    reference, serial_calls = rollout(False)
-    actual, batch_calls = rollout(True)
+    reference = rollout(False)
+    actual = rollout(True)
     torch.testing.assert_close(actual, reference, atol=2e-6, rtol=1e-5)
-    if teacher:
-        assert 0 < batch_calls < serial_calls

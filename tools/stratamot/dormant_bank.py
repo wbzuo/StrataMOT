@@ -29,8 +29,6 @@ def add_dormant_arguments(parser):
             kwargs["type"] = type(default)
         if name == "dual_ema_mode":
             kwargs["choices"] = ("off", "max", "mean")
-        elif name == "fusion_mode":
-            kwargs["choices"] = ("weighted", "zscore")
         parser.add_argument(option, **kwargs)
 
 
@@ -45,7 +43,6 @@ def resolve_dormant_parameters(config, args=None):
     if multiplier > 0:
         parameters["max_dormant_age"] = round(multiplier * int(config.get("MISS_TOLERANCE", 30)))
     parameters["dual_ema_mode"] = parameters["dual_ema_mode"].lower()
-    parameters["fusion_mode"] = parameters["fusion_mode"].lower()
     return parameters
 
 

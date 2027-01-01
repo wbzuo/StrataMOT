@@ -55,7 +55,7 @@ def test_writeback_mixed_ages_and_unmatched_tracks(same_gap):
     memory = TrackMemory(4, 3, 20)
     for i in range(4):
         times = [0, 1 if same_gap else i + 1] if i else [1]
-        memory.records.append(TrackRecord(i + 11, i, torch.zeros(4), torch.ones(4), times[-1],
+        memory.records.append(TrackRecord(i + 11, i, torch.zeros(4), torch.ones(2), times[-1],
                                           [torch.zeros(4)] * len(times), [torch.zeros(4)] * len(times), times))
     model = SimpleNamespace(update_query=lambda f, b, g, h: f, init_query=lambda f, b: f)
     memory.next_id = 15
@@ -67,7 +67,7 @@ def test_writeback_mixed_ages_and_unmatched_tracks(same_gap):
         scores, 7, assignment=assignment)
     assert ids.tolist() == [14, 13, 11, -1, 15]
     for j, i in assignment["matches"].tolist():
-        v = boxes[j] / (6 if same_gap else 6 - i)
+        v = boxes[j, :2] / (6 if same_gap else 6 - i)
         expected = v if not i else 0.6 * v + 0.4 * torch.ones_like(v)
         assert torch.equal(memory.records[i].velocity, expected)
     assert memory.records[1].last_time == (1 if same_gap else 2)

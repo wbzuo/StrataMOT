@@ -249,7 +249,7 @@ def resolve_detr_grad_chunk(config, total_grad_frames):
 def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, stop=None,
                            need_backbone_feats=None, reid_gallery_out=None):
     """Run frozen DETR + matcher once across [start, stop) in chunks."""
-    from models.stratamot.appearance import pairwise_box_iou
+    from tools.stratamot.criterion import clean_detection_mask
 
     images, annotations = batch["images"], batch["annotations"]
     batch_size, length = images.tensors.shape[:2]
@@ -266,6 +266,7 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
     extract_reid_gallery = (reid_gallery_out is not None and bool(getattr(model, "use_roi_reid", False)))
     need_detr_feats = keep_backbone_feats or extract_reid_gallery
     reid_clean_iou_max = float(config.get("ROI_REID_CLEAN_IOU_MAX", 0.30))
+    reid_clean_score_min = float(config.get("ROI_REID_CLEAN_SCORE_MIN", 0.50))
     padded_hw = tuple(images.tensors.shape[-2:])
     with _no_grad_autocast_safe(images.tensors.device.type):
         for c_start in range(start, stop, det_chunk):
@@ -300,12 +301,19 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
                         gt_ids = annotations[b][t_idx]["id"].to(flat_imgs.device).long()
                         if len(gt_b) == 0:
                             continue
-                        if len(gt_b) >= 2:
-                            iou_m = pairwise_box_iou(gt_b)
-                            iou_m.fill_diagonal_(0.0)
-                            keep = (gt_ids >= 0) & (iou_m.amax(dim=1) < reid_clean_iou_max)
-                        else:
-                            keep = gt_ids >= 0
+                        gt_scores = None
+                        if reid_clean_score_min > 0.0 and "pred_logits" in frame_raw:
+                            q_m, g_m = chunk_matches[b * chunk_len + offset]
+                            gt_scores = torch.zeros(len(gt_b), dtype=torch.float32, device=flat_imgs.device)
+                            if len(q_m) > 0:
+                                pred_s = frame_raw["pred_logits"][b].detach().float().sigmoid().max(dim=-1).values
+                                q_m_t = torch.as_tensor(q_m, dtype=torch.long, device=flat_imgs.device)
+                                g_m_t = torch.as_tensor(g_m, dtype=torch.long, device=flat_imgs.device)
+                                gt_scores[g_m_t] = pred_s[q_m_t]
+                        keep = clean_detection_mask(
+                            gt_b, gt_ids, gt_scores,
+                            iou_max=reid_clean_iou_max, score_min=reid_clean_score_min,
+                        )
                         if not keep.any():
                             continue
                         vhw = (int((~images.mask[b, t_idx, :, 0]).sum().item()),
@@ -315,7 +323,7 @@ def precompute_frozen_detr(model, batch, detector_criterion, config, start=0, st
                             reid_gallery_out[b][0].append(emb.detach())
                             reid_gallery_out[b][1].append(gt_ids[keep].detach())
                     if not keep_backbone_feats:
-                        for bk in ("backbone_c2", "backbone_c3", "backbone_c4"):
+                        for bk in ("backbone_c3", "backbone_c4", "backbone_c5"):
                             frame_raw.pop(bk, None)
                 cached_raw[t_idx] = frame_raw
                 cached_matches[t_idx] = [chunk_matches[b * chunk_len + offset] for b in range(batch_size)]
@@ -412,7 +420,6 @@ def _batched_model_forward(model, stream_inputs, *, return_full=True):
             "det_nodes": out["det_nodes"][d0:d1],
             "track_nodes": out["track_nodes"][t0:t1],
             "motion_boxes": out["motion_boxes"][t0:t1],
-            "motion_log_variance": out["motion_log_variance"][t0:t1],
             "coarse_logits": out["coarse_logits"][d0:d1, t0:t1],
             "candidate_mask": out["candidate_mask"][d0:d1, t0:t1],
             "natural_candidate_mask": out["natural_candidate_mask"][d0:d1, t0:t1],
@@ -423,7 +430,7 @@ def _batched_model_forward(model, stream_inputs, *, return_full=True):
 def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                  memories=None, start=0, stop=None, run_diagnostics=True):
     """Compute one Stage-B closed-loop gradient window; caller backprops it before the next window."""
-    from models.stratamot.appearance import gate_foreground_bce_loss, pairwise_box_iou
+    from models.stratamot.appearance import gate_foreground_bce_loss
     from models.stratamot.assignment import teacher_assignment
     from models.stratamot.detection_adapter import DetectionAdapter
     from models.stratamot.track_memory import (
@@ -433,7 +440,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
         resolve_history_length,
     )
     from models.stratamot.track_updater import TrackUpdater
-    from tools.stratamot.criterion import query_supcon_loss, roi_reid_contrastive_loss
+    from tools.stratamot.criterion import clean_detection_mask
     from tools.stratamot.diagnostics import identity_diagnostics
 
     images, annotations, metas = batch["images"], batch["annotations"], batch["metas"]
@@ -473,15 +480,12 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     adapter = DetectionAdapter(config=config)
     min_birth_score = float(config.get("NEWBORN_THRESH", 0.6))
     velocity_ema = float(config.get("VELOCITY_EMA", 0.6))
-    velocity_jump_gate = bool(config.get("VELOCITY_JUMP_GATE", False))
     batch_history = bool(config.get("BATCH_HISTORY", False))
     updater = TrackUpdater(min_birth_score=min_birth_score, velocity_ema=velocity_ema,
                            strict_birth=bool(config.get("MOTIP_PROTOCOL", True)),
                            protocol=resolve_assignment_protocol(config),
-                           id_thresh=float(config.get("ID_THRESH", 0.2)),
-                           velocity_jump_gate=velocity_jump_gate)
-    teacher_updater = TrackUpdater(min_birth_score=0.0, velocity_ema=velocity_ema,
-                                   strict_birth=False, velocity_jump_gate=velocity_jump_gate)
+                           id_thresh=float(config.get("ID_THRESH", 0.2)))
+    teacher_updater = TrackUpdater(min_birth_score=0.0, velocity_ema=velocity_ema, strict_birth=False)
 
     probability = sampling_probability(config, epoch)
     dropout = float(config.get("OBSERVATION_DROPOUT", 0.0))
@@ -489,23 +493,34 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     unroll = int(config.get("TBPTT_STEPS", 4))
     use_roi_reid = bool(getattr(model, "use_roi_reid", False))
     reid_use_ctx = use_roi_reid and bool(config.get("ROI_REID_USE_CONTEXT", True))
-    need_context_reid = use_roi_reid and bool(getattr(model, "use_pair_reid", False))
     padded_hw = tuple(images.tensors.shape[-2:])
     if unroll < 1 or span < 1:
         raise ValueError("TBPTT and occlusion span must be positive")
+
+    cached_reid_gallery = batch.pop("_cached_reid_gallery", None)
+    if cached_reid_gallery is not None and reid_use_ctx:
+        for b in range(batch_size):
+            if cached_reid_gallery[b][0]:
+                pool = getattr(memories[b], "_reid_pool", None)
+                if pool is None:
+                    pool = ([], [])
+                    memories[b]._reid_pool = pool
+                pool[0].extend(cached_reid_gallery[b][0])
+                pool[1].extend(cached_reid_gallery[b][1])
 
     anchor_param = next((p for p in model.parameters() if p.requires_grad), next(model.parameters()))
     total = anchor_param.reshape(-1)[0] * 0
     metrics, gpu_metrics = {}, {}
     denominator = length - context
-    reid_sup_embs = [[] for _ in range(batch_size)]
-    reid_sup_ids = [[] for _ in range(batch_size)]
-    reid_clean_embs = [[] for _ in range(batch_size)]
-    reid_clean_ids = [[] for _ in range(batch_size)]
+    sup_frac = float(max(0, stop - max(start, context))) / float(denominator)
+    aux_window_scale = sup_frac
+    scale_aux_by_det = bool(config.get("SCALE_AUX_BY_DET_NORM", True))
+    reid_clean_by_b = [([], []) for _ in range(batch_size)]
     fg_bce_losses = []
     fg_bce_w = float(config.get("ROI_REID_FG_BCE_WEIGHT", 0.1))
     reid_clean_iou_max = float(config.get("ROI_REID_CLEAN_IOU_MAX", 0.30))
     reid_clean_score_min = float(config.get("ROI_REID_CLEAN_SCORE_MIN", 0.50))
+    fpn_stride = float(getattr(model.appearance, "fpn_stride", 8.0)) if use_roi_reid else 8.0
 
     precomputed = batch.get("_cached_detr")
     context_stop = min(stop, context)
@@ -537,7 +552,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     reid_gallery_out.append(pool)
             cached_context_raw, cached_context_matches = precompute_frozen_detr(
                 model, batch, detector_criterion, config, start=start, stop=context_stop,
-                need_backbone_feats=need_context_reid,
+                need_backbone_feats=False,
                 reid_gallery_out=reid_gallery_out,
             )
         if sup_start < stop:
@@ -563,7 +578,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
             if nograd_offsets:
                 ng_t_all = [sup_start + off for off in nograd_offsets]
                 ng_chunk = resolve_detr_context_chunk(config, len(ng_t_all), batch_size=batch_size)
-                need_ng_bb = use_roi_reid and (need_context_reid or reid_use_ctx or bool(ng_t_all and ng_t_all[0] in sup_grad_t_set))
+                need_ng_bb = use_roi_reid and (reid_use_ctx or bool(ng_t_all and ng_t_all[0] in sup_grad_t_set))
                 with _no_grad_autocast_safe(images.tensors.device.type):
                     for c0 in range(0, len(ng_t_all), ng_chunk):
                         ng_t = ng_t_all[c0:c0 + ng_chunk]
@@ -626,6 +641,8 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     )
                     det_scale = (_all_reduce_box_count(grad_box_sum, g_imgs.device)
                                  / _all_reduce_box_count(full_box_sum, g_imgs.device))
+                    if scale_aux_by_det:
+                        aux_window_scale = det_scale
                 else:
                     det_scale = float(sup_len) / float(denominator)
                 detr_loss_w = float(config.get("DETR_LOSS_WEIGHT", 1.0))
@@ -645,6 +662,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     q_supcon_use_ctx = bool(config.get("QUERY_SUPCON_USE_CONTEXT", True))
     q_supcon_grad_only = bool(config.get("QUERY_SUPCON_GRAD_ANCHORS_ONLY", True))
     q_supcon_clean_iou = float(config.get("QUERY_SUPCON_CLEAN_IOU_MAX", 0.30))
+    q_supcon_clean_score = float(config.get("QUERY_SUPCON_CLEAN_SCORE_MIN", 0.50))
 
     def _gather_qsc(raw_dict, matches_dict, t_range, b_idx, detach=False):
         embs_l, ids_l = [], []
@@ -654,21 +672,23 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
             q_idx, gt_idx = matches_dict[t_idx][b_idx]
             if len(q_idx) == 0:
                 continue
-            out_b = raw_dict[t_idx]["outputs"][b_idx]
+            raw_t = raw_dict[t_idx]
+            out_b = raw_t["outputs"][b_idx]
             q_idx_t = torch.as_tensor(q_idx, dtype=torch.long, device=out_b.device)
             gt_idx_t = torch.as_tensor(gt_idx, dtype=torch.long, device=out_b.device)
             ann_ids = annotations[b_idx][t_idx]["id"].to(out_b.device)
             e_t = out_b[q_idx_t]
             id_t = ann_ids[gt_idx_t]
-            if q_supcon_clean_iou > 0.0 and len(gt_idx_t) >= 2:
-                gt_boxes = annotations[b_idx][t_idx]["bbox"].to(out_b.device)[gt_idx_t].float()
-                iou_m = pairwise_box_iou(gt_boxes)
-                iou_m.fill_diagonal_(0.0)
-                keep = iou_m.amax(dim=1) < q_supcon_clean_iou
-                if not keep.any():
-                    continue
-                e_t = e_t[keep]
-                id_t = id_t[keep]
+            gt_boxes = annotations[b_idx][t_idx]["bbox"].to(out_b.device)[gt_idx_t].float()
+            q_scores = (
+                raw_t["pred_logits"][b_idx][q_idx_t].detach().float().sigmoid().max(dim=-1).values
+                if "pred_logits" in raw_t else None
+            )
+            keep = clean_detection_mask(gt_boxes, id_t, q_scores, iou_max=q_supcon_clean_iou, score_min=q_supcon_clean_score)
+            if not keep.any():
+                continue
+            e_t = e_t[keep]
+            id_t = id_t[keep]
             if detach:
                 e_t = e_t.detach()
                 id_t = id_t.detach()
@@ -692,14 +712,11 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
     if q_supcon_w > 0.0 and cached_sup_raw:
         sup_has_grad = any(cached_sup_raw[t_idx]["outputs"].requires_grad for t_idx in cached_sup_raw)
         if sup_has_grad:
-            q_temp = float(config.get("QUERY_SUPCON_TEMP", 0.07))
-            q_loss_sum, q_pos_sum, q_neg_sum, q_valid_b = total * 0.0, 0.0, 0.0, 0
-            q_anchor_total = 0
-            q_sup_len = max(1, stop - sup_start)
             grad_t_list = [t_idx for t_idx in range(sup_start, stop)
                            if t_idx in cached_sup_raw and cached_sup_raw[t_idx]["outputs"].requires_grad]
             nograd_t_list = [t_idx for t_idx in range(sup_start, stop)
                              if t_idx in cached_sup_raw and not cached_sup_raw[t_idx]["outputs"].requires_grad]
+            anchors_by_b, galleries_by_b, pool_updates = [], [], []
             for b in range(batch_size):
                 anchor_range = grad_t_list if q_supcon_grad_only else range(sup_start, stop)
                 q_embs, q_ids = _gather_qsc(cached_sup_raw, cached_sup_matches, anchor_range, b, detach=False)
@@ -707,62 +724,45 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     _gather_qsc(cached_sup_raw, cached_sup_matches, nograd_t_list, b, detach=True)
                     if (q_supcon_grad_only and nograd_t_list) else ([], [])
                 )
-                if q_embs:
-                    q_embs_cat = torch.cat(q_embs, dim=0)
-                    a_id = torch.cat(q_ids, dim=0)
-                    project_fn = getattr(model, "project_qsc", None)
-                    a_emb = project_fn(q_embs_cat) if project_fn is not None else q_embs_cat
-                    g_parts_e, g_parts_id = [], []
-                    if q_supcon_use_ctx:
-                        pool = getattr(memories[b], "_qsc_pool", None)
-                        if pool and pool[0]:
-                            g_parts_e.extend(pool[0])
-                            g_parts_id.extend(pool[1])
+                g_parts_e, g_parts_id = [], []
+                if q_supcon_use_ctx:
+                    pool = getattr(memories[b], "_qsc_pool", None)
+                    if pool and pool[0]:
+                        g_parts_e.extend(pool[0])
+                        g_parts_id.extend(pool[1])
+                if ng_embs:
+                    g_parts_e.extend(ng_embs)
+                    g_parts_id.extend(ng_ids)
+                anchors_by_b.append((q_embs, q_ids))
+                galleries_by_b.append((g_parts_e, g_parts_id))
+                pool_updates.append((q_embs, q_ids, ng_embs, ng_ids))
+
+            q_loss, q_stats = criterion.compute_qsc_loss(
+                model, anchors_by_b, galleries_by_b, scale=aux_window_scale,
+            )
+            if q_loss is not None:
+                total = total + q_loss
+                for k, v in q_stats.items():
+                    metrics[k] = metrics.get(k, 0.0) + v
+            if q_supcon_use_ctx:
+                for b, (q_embs, q_ids, ng_embs, ng_ids) in enumerate(pool_updates):
+                    if not q_embs and not ng_embs:
+                        continue
+                    pool = getattr(memories[b], "_qsc_pool", None)
+                    if pool is None:
+                        pool = ([], [])
+                        memories[b]._qsc_pool = pool
+                    if q_embs:
+                        pool[0].append(torch.cat(q_embs, dim=0).detach())
+                        pool[1].append(torch.cat(q_ids, dim=0).detach())
                     if ng_embs:
-                        g_parts_e.extend(ng_embs)
-                        g_parts_id.extend(ng_ids)
-                    g_emb = g_id = None
-                    if g_parts_e:
-                        g_raw = torch.cat(g_parts_e, dim=0)
-                        if project_fn is not None:
-                            with _no_grad_autocast_safe(g_raw.device.type):
-                                g_emb = project_fn(g_raw)
-                        else:
-                            g_emb = g_raw
-                        g_id = torch.cat(g_parts_id, dim=0)
-                    lb, pos_m, neg_m, cnt = query_supcon_loss(
-                        a_emb, a_id, gallery_embs=g_emb, gallery_ids=g_id, temperature=q_temp
-                    )
-                    if cnt > 0:
-                        q_loss_sum = q_loss_sum + lb
-                        q_pos_sum += float(pos_m)
-                        q_neg_sum += float(neg_m)
-                        q_valid_b += 1
-                        q_anchor_total += int(cnt)
-                    if q_supcon_use_ctx:
-                        pool = getattr(memories[b], "_qsc_pool", None)
-                        if pool is None:
-                            pool = ([], [])
-                            memories[b]._qsc_pool = pool
-                        pool[0].append(q_embs_cat.detach())
-                        pool[1].append(a_id.detach())
-                        if ng_embs:
-                            pool[0].extend(ng_embs)
-                            pool[1].extend(ng_ids)
-            if q_valid_b > 0:
-                q_window_w = float(q_sup_len) / float(denominator)
-                q_term = (q_loss_sum / float(q_valid_b)) * q_window_w
-                total = total + q_supcon_w * q_term
-                metrics["loss_query_supcon"] = metrics.get("loss_query_supcon", 0.0) + float(q_term.detach())
-                metrics["query_supcon_pos_sim_sum"] = metrics.get("query_supcon_pos_sim_sum", 0.0) + q_pos_sum
-                metrics["query_supcon_neg_sim_sum"] = metrics.get("query_supcon_neg_sim_sum", 0.0) + q_neg_sum
-                metrics["query_supcon_sim_count"] = metrics.get("query_supcon_sim_count", 0.0) + float(q_valid_b)
-                metrics["query_supcon_anchors"] = metrics.get("query_supcon_anchors", 0.0) + float(q_anchor_total)
+                        pool[0].extend(ng_embs)
+                        pool[1].extend(ng_ids)
 
     context_detections = {}
     if cached_context_raw and probability == 1.0 and config.get("BATCH_CONTEXT", False):
         context_detections = adapter.select_context(cached_context_raw)
-    batch_gru = (batch_size > 1 and config.get("BATCH_GRU", False) and model.recursive_query)
+    norm_clip_times = bool(config.get("NORMALIZE_CLIP_TIMESTAMPS", True))
     context_edge_max = []
     segments = []
     if start < context_stop:
@@ -799,10 +799,9 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                         eq = sel_idx[:, None] == q_t[None, :]
                         matched_ids = ann_ids[g_t[eq.float().argmax(dim=1)]]
                         identities = torch.where(eq.any(dim=1), matched_ids, identities)
-                    time_val = int(metas[b][t]["frame_idx"])
+                    time_val = float(t) if norm_clip_times else int(metas[b][t]["frame_idx"])
                     history = memory.as_dict(
                         time_val, device=frame_device, dtype=selected["features"].dtype,
-                        include_reid=need_context_reid,
                     )
                     track_gt = (torch.as_tensor(memory.gt_ids, dtype=torch.long, device=frame_device)
                                 if supervised or not predicted else None)
@@ -811,7 +810,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                         max((len(r.features) for r in memory.records), default=0),
                     )
                     det_reid = None
-                    need_frame_reid = use_roi_reid and (is_reid_anchor_t or need_context_reid or (supervised and reid_use_ctx))
+                    need_frame_reid = use_roi_reid and (is_reid_anchor_t or (supervised and reid_use_ctx))
                     if need_frame_reid and raw.get("backbone_c3") is not None:
                         vhw = raw.get("valid_hw")
                         phw = raw.get("padded_hw", padded_hw)
@@ -834,26 +833,19 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                                 vhw_b = vhw[b:b + 1] if isinstance(vhw, torch.Tensor) and vhw.ndim == 2 else [vhw]
                                 phw_b = phw[b:b + 1] if isinstance(phw, torch.Tensor) and phw.ndim == 2 else phw
                                 fg_bce_losses.append(gate_foreground_bce_loss(
-                                    gate_2d, [targets[b]["boxes"]], vhw_b, phw_b
+                                    gate_2d, [targets[b]["boxes"]], vhw_b, phw_b, stride=fpn_stride,
                                 ))
                         else:
                             det_reid = extracted
                         if supervised and det_reid is not None and len(det_reid) > 0:
-                            s_boxes = selected["boxes"].detach().float()
-                            if len(s_boxes) >= 2:
-                                iou_m = pairwise_box_iou(s_boxes)
-                                iou_m.fill_diagonal_(0.0)
-                                max_iou_r = iou_m.amax(dim=1)
-                            else:
-                                max_iou_r = s_boxes.new_zeros((len(s_boxes),))
-                            c_mask = (identities >= 0) & (max_iou_r < reid_clean_iou_max) & (selected["scores"].detach() >= reid_clean_score_min)
-                            if is_reid_anchor_t:
-                                reid_sup_embs[b].append(det_reid)
-                                reid_sup_ids[b].append(identities)
-                                if c_mask.any():
-                                    reid_clean_embs[b].append(det_reid[c_mask])
-                                    reid_clean_ids[b].append(identities[c_mask])
-                            elif reid_use_ctx and c_mask.any():
+                            c_mask = clean_detection_mask(
+                                selected["boxes"], identities, selected["scores"],
+                                iou_max=reid_clean_iou_max, score_min=reid_clean_score_min,
+                            )
+                            if is_reid_anchor_t and c_mask.any():
+                                reid_clean_by_b[b][0].append(det_reid[c_mask])
+                                reid_clean_by_b[b][1].append(identities[c_mask])
+                            elif (not is_reid_anchor_t) and reid_use_ctx and c_mask.any():
                                 # Non-grad frames go to the detached gallery (exact Stage-A parity).
                                 r_pool = getattr(memories[b], "_reid_pool", None)
                                 if r_pool is None:
@@ -887,7 +879,6 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
 
                 predicted_inputs = [(out, sc["scores"]) for sc, out in zip(stream_ctx, outs) if sc["predicted"]]
                 assignments = iter(updater.assignment.batch(predicted_inputs)) if len(predicted_inputs) > 1 else None
-                pending_queries = [] if batch_gru else None
                 for b, (sc, out) in enumerate(zip(stream_ctx, outs)):
                     memory, predicted = sc["memory"], sc["predicted"]
                     selected, identities, track_gt = sc["selected"], sc["identities"], sc["track_gt"]
@@ -944,8 +935,7 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
                     writeback = updater if predicted else teacher_updater
                     writeback(memory, model, out, features, boxes, selected["scores"], sc["time"],
                               assignment=assignment, det_gt_ids=identities, det_reid=det_reid,
-                              pending_queries=pending_queries, batch_history=batch_history)
-                TrackUpdater.flush_queries(model, pending_queries)
+                              batch_history=batch_history)
                 boundary = (t == start) if not supervised else (
                     (t - context + 1) % unroll == 0 or t == stop - 1
                 )
@@ -962,59 +952,26 @@ def compute_clip(model, batch, detector_criterion, criterion, config, epoch=0,
         for key, value in zip(gpu_metrics, torch.stack(tuple(gpu_metrics.values())).tolist()):
             metrics[key] = metrics.get(key, 0.0) + value
 
-    reid_w = float(config.get("ROI_REID_LOSS_WEIGHT", 0.2))
-    sup_frac = float(max(0, stop - max(start, context))) / float(denominator)
-    if use_roi_reid and reid_w > 0.0:
-        temp = float(config.get("ROI_REID_TEMP", 0.07))
-        reid_loss_sum, pos_sum, neg_sum, valid_b = total * 0.0, 0.0, 0.0, 0
-        for b in range(batch_size):
-            lb, pos_m, neg_m, cnt = None, 0.0, 0.0, 0
-            g_emb = g_id = None
-            if reid_use_ctx:
-                r_pool = getattr(memories[b], "_reid_pool", None)
-                if r_pool and r_pool[0]:
-                    g_emb = torch.cat(r_pool[0], dim=0)
-                    g_id = torch.cat(r_pool[1], dim=0)
-            if reid_clean_embs[b]:
-                a_emb = torch.cat(reid_clean_embs[b], dim=0)
-                a_id = torch.cat(reid_clean_ids[b], dim=0)
-                if reid_use_ctx and g_emb is not None:
-                    lb, pos_m, neg_m, cnt = query_supcon_loss(
-                        a_emb, a_id, gallery_embs=g_emb, gallery_ids=g_id, temperature=temp
-                    )
-                else:
-                    lb, pos_m, neg_m, cnt = roi_reid_contrastive_loss(a_emb, a_id, temperature=temp)
-                if reid_use_ctx:
+    if use_roi_reid:
+        reid_galleries = (
+            [getattr(memories[b], "_reid_pool", ([], [])) for b in range(batch_size)]
+            if reid_use_ctx else None
+        )
+        reid_loss, reid_stats = criterion.compute_reid_loss(
+            reid_clean_by_b, reid_galleries, fg_bce_losses, scale=aux_window_scale,
+        )
+        if reid_loss is not None:
+            total = total + reid_loss
+            for k, v in reid_stats.items():
+                metrics[k] = metrics.get(k, 0.0) + v
+        if reid_use_ctx:
+            for b in range(batch_size):
+                if reid_clean_by_b[b][0]:
                     r_pool = getattr(memories[b], "_reid_pool", None)
                     if r_pool is None:
                         r_pool = ([], [])
                         memories[b]._reid_pool = r_pool
-                    r_pool[0].append(a_emb.detach())
-                    r_pool[1].append(a_id.detach())
-            if cnt == 0 and reid_sup_embs[b]:
-                a_emb = torch.cat(reid_sup_embs[b], dim=0)
-                a_id = torch.cat(reid_sup_ids[b], dim=0)
-                if reid_use_ctx and g_emb is not None:
-                    lb, pos_m, neg_m, cnt = query_supcon_loss(
-                        a_emb, a_id, gallery_embs=g_emb, gallery_ids=g_id, temperature=temp
-                    )
-                else:
-                    lb, pos_m, neg_m, cnt = roi_reid_contrastive_loss(a_emb, a_id, temperature=temp)
-            if cnt > 0:
-                reid_loss_sum = reid_loss_sum + lb
-                pos_sum += float(pos_m)
-                neg_sum += float(neg_m)
-                valid_b += 1
-        if valid_b > 0:
-            reid_term = (reid_loss_sum / float(valid_b)) * sup_frac
-            total = total + reid_w * reid_term
-            metrics["loss_reid"] = metrics.get("loss_reid", 0.0) + float(reid_term.detach())
-            metrics["reid_pos_sim_sum"] = metrics.get("reid_pos_sim_sum", 0.0) + pos_sum
-            metrics["reid_neg_sim_sum"] = metrics.get("reid_neg_sim_sum", 0.0) + neg_sum
-            metrics["reid_sim_count"] = metrics.get("reid_sim_count", 0.0) + float(valid_b)
-    if use_roi_reid and fg_bce_w > 0.0 and fg_bce_losses:
-        fg_term = torch.stack(fg_bce_losses).mean() * sup_frac
-        total = total + fg_bce_w * fg_term
-        metrics["loss_fg_bce"] = metrics.get("loss_fg_bce", 0.0) + float(fg_term.detach())
+                    r_pool[0].append(torch.cat(reid_clean_by_b[b][0], dim=0).detach())
+                    r_pool[1].append(torch.cat(reid_clean_by_b[b][1], dim=0).detach())
     metrics["sampling_probability"] = probability
     return total, finalize_metrics(metrics)

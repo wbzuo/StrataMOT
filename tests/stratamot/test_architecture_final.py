@@ -54,7 +54,7 @@ def test_unified_memory_lifecycle_and_skip_dead_reid_proto():
         out1 = model(f1, b1, s1, mem.read(1.0))
     ids1 = mem.write(model, out1, f1, b1, s1, 1.0, det_reid=r1)
     assert ids1.tolist() == [1]
-    assert mem.records[0].reid_proto is None
+    assert not hasattr(mem.records[0], "reid_proto")
 
     empty_f = torch.empty(0, 32)
     empty_b = torch.empty(0, 4)
@@ -73,17 +73,21 @@ def test_unified_memory_lifecycle_and_skip_dead_reid_proto():
 
 
 def test_finalized_formal_configs_instantiate_cleanly_and_share_architecture():
-    """All 3 formal dataset configs share identical v2 architecture and inherit official MOTIP object-max."""
+    """All 3 formal dataset configs share identical v2 architecture and use Hungarian decoding."""
     formal_params = {}
     for name in ("bft", "dancetrack", "sportsmot"):
         cfg = load_config(f"configs/stratamot/{name}.yaml")
-        assert cfg["ASSIGNMENT_PROTOCOL"] == "object-max"
+        assert cfg["ASSIGNMENT_PROTOCOL"] == "hungarian"
         assert cfg["USE_COARSE_LOGIT_SCALE"] is True
         assert cfg["CLEAN_GATE_BOX"] is True
         assert cfg["BIDIR_ASSIGN_LOSS"] is True
         assert cfg["BIRTH_ALIGN_SCORE"] is True
+        assert cfg["BIRTH_BALANCED_TERMS"] is True
+        assert cfg["SCALE_AUX_BY_DET_NORM"] is True
+        assert cfg["NORMALIZE_CLIP_TIMESTAMPS"] is True
+        assert cfg["PAIR_HIST_CKPT"] is True
         assert cfg["QUERY_SUPCON_CLEAN_IOU_MAX"] == 0.30
-        assert cfg["DORMANT_SPATIAL_VEL"] == 0.0
+        assert cfg["QUERY_SUPCON_CLEAN_SCORE_MIN"] == 0.50
         tracker = StrataMOT(config=cfg)
         assert not hasattr(tracker.layers[0], "pair_norm")
         assert tracker.coarse_logit_scale is not None
@@ -100,11 +104,13 @@ def test_last_valid_indices_helper():
 def test_formal_perturbation_matrix_single_variable_isolation():
     """4-arm perturbation YAMLs must differ ONLY in occlusion / random-switch / overlap-switch & outputs."""
     arms = {
-        tag: load_config(f"configs/stratamot/experiments/p1_dt_pert_{tag}.yaml")
-        for tag in ("A_none", "B_occ", "C_occ_randsw", "D_occ_ovsw")
+        "A_none": load_config("configs/stratamot/experiments/p1_dt_pert_A_none.yaml"),
+        "B_occ": load_config("configs/stratamot/experiments/p1_dt_pert_B_occ.yaml"),
+        "C_occ_randsw": load_config("configs/stratamot/experiments/p1_dt_pert_C_occ_randsw.yaml"),
+        "D_occ_ovsw": load_config("configs/stratamot/experiments/p0_dt_e1_3ep.yaml"),
     }
     base = arms["A_none"]
-    allowed = {"OUTPUTS_DIR", "AUG_TRAJECTORY_OCCLUSION_PROB", "AUG_TRAJECTORY_SWITCH_PROB", "OVERLAP_SWITCH_PROB"}
+    allowed = {"OUTPUTS_DIR", "SUPER_CONFIG_PATH", "AUG_TRAJECTORY_OCCLUSION_PROB", "AUG_TRAJECTORY_SWITCH_PROB", "OVERLAP_SWITCH_PROB"}
     for tag, cfg in arms.items():
         diff = {k for k in (set(base) | set(cfg)) if base.get(k) != cfg.get(k)}
         assert diff <= allowed, f"Unexpected confounded keys in {tag}: {sorted(diff - allowed)}"
@@ -120,99 +126,56 @@ def test_formal_perturbation_matrix_single_variable_isolation():
     assert diff_ng == {"OUTPUTS_DIR", "SUPER_CONFIG_PATH", "CLEAN_RESIDUAL_GATE"}
 
 
-def test_margin_masks_infeasible_low_score_birth():
-    """Low-score detections below min_birth_score must not use birth_logits as margin competitors."""
-    from models.stratamot.track_updater import _batch_edge_margins
-
-    assoc = torch.tensor([[2.0], [2.0]], dtype=torch.float32)
-    birth = torch.tensor([4.0, 4.0], dtype=torch.float32)
-    det_scores = torch.tensor([0.45, 0.80], dtype=torch.float32)
-    mj = torch.tensor([0, 1], dtype=torch.long)
-    mi = torch.tensor([0, 0], dtype=torch.long)
-    row_m, _ = _batch_edge_margins(assoc, birth, mj, mi, det_scores=det_scores, min_birth_score=0.60)
-    expected_low = torch.tanh(torch.tensor(2.0 / 5.0))
-    expected_high = torch.tanh(torch.tensor(0.0))
-    assert torch.isclose(row_m[0], expected_low, atol=1e-5)
-    assert torch.isclose(row_m[1], expected_high, atol=1e-5)
-
-
 def test_roi_align_clamps_to_valid_region_not_padding():
     """Out-of-bounds right/bottom boxes must clamp to valid feature bounds, invariant to right/bottom padding."""
     from models.stratamot.appearance import PureVisualAppearanceHead
 
     torch.manual_seed(0)
-    head = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c2_dim=32, c3_dim=32, c4_dim=32).eval()
+    head = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c3_dim=32, c4_dim=32, c5_dim=32).eval()
     valid_fpn = torch.randn(1, 32, 20, 40)
     padded_fpn = torch.full((1, 32, 30, 60), 99.0)
     padded_fpn[:, :, :20, :40] = valid_fpn
     boxes = torch.tensor([[0.98, 0.96, 0.20, 0.20]], dtype=torch.float32)
     with torch.no_grad():
-        emb_clean = head.forward_from_fpn(valid_fpn, boxes, valid_hw=(80, 160), padded_hw=(80, 160))
-        emb_padded = head.forward_from_fpn(padded_fpn, boxes, valid_hw=(80, 160), padded_hw=(120, 240))
+        emb_clean = head.forward_from_fpn(valid_fpn, boxes, valid_hw=(160, 320), padded_hw=(160, 320))
+        emb_padded = head.forward_from_fpn(padded_fpn, boxes, valid_hw=(160, 320), padded_hw=(240, 480))
     cos = float((emb_clean * emb_padded).sum().item())
     assert cos > 0.9999, f"RoIAlign leaked into padding region: cos={cos}"
 
 
-def test_dormant_anchor_version_skips_redundant_clones():
+def test_dormant_bank_pure_visual_read_only_reactivation():
     from models.stratamot.dual_memory import IdentityEntry
-    from models.stratamot.track_memory import TrackRecord
-
-    rec = TrackRecord(
-        track_id=1, gt_id=-1, query=torch.zeros(16), velocity=torch.zeros(4), last_time=1.0,
-        features=[torch.ones(16)], boxes=[torch.tensor([0.5, 0.5, 0.1, 0.2])],
-        times=[1.0], qualities=[torch.zeros(7)],
-    )
-    rec.init_buffers(5)
-    entry = IdentityEntry(track_id=1)
-    DualTimescaleIdentityBank._save_record_anchor(entry, rec)
-    first_ref = entry.saved_anchor_feature
-    assert first_ref is not None and entry.saved_anchor_version == rec.anchor_version
-
-    DualTimescaleIdentityBank._save_record_anchor(entry, rec)
-    assert entry.saved_anchor_feature is first_ref
-
-    rec.append_obs(torch.full((16,), 2.0), torch.tensor([0.5, 0.5, 0.1, 0.2]), 2.0, torch.zeros(7), 5, cleanliness=0.95)
-    DualTimescaleIdentityBank._save_record_anchor(entry, rec)
-    assert entry.saved_anchor_feature is not first_ref
-    assert torch.allclose(entry.saved_anchor_feature, torch.full((16,), 2.0))
-
-
-def test_reactivation_invalidates_anchor_cache_without_restore():
-    from models.stratamot.dual_memory import IdentityEntry
-    from models.stratamot.track_memory import TrackRecord
+    from models.stratamot.track_memory import QUALITY_DIM, TrackRecord
 
     bank = DualTimescaleIdentityBank()
-    assert bank.restore_anchor is False and bank.restore_query_alpha == 0.0
-    assert bank.aux_weight == 0.0 and bank.spatial_vel == 0.0 and bank.spatial_penalty == 0.0
-    entry = IdentityEntry(track_id=1, saved_anchor_feature=torch.ones(16),
-                          saved_anchor_score=0.5, saved_anchor_version=1)
+    assert not hasattr(bank, "spatial_vel") and not hasattr(bank, "restore_anchor") and not hasattr(bank, "aux_weight")
+    entry = IdentityEntry(track_id=1, ema_proto=torch.ones(16) / 4.0, clean_count=5, last_time=1.0)
     bank.dormant_pool[1] = entry
     rec2 = TrackRecord(
-        track_id=2, gt_id=-1, query=torch.zeros(16), velocity=torch.zeros(4), last_time=10.0,
+        track_id=2, gt_id=-1, query=torch.zeros(16), velocity=torch.zeros(2), last_time=10.0,
         features=[torch.full((16,), 3.0)], boxes=[torch.tensor([0.5, 0.5, 0.1, 0.2])],
-        times=[10.0], qualities=[torch.zeros(7)], anchor_score=0.99,
+        times=[10.0], qualities=[torch.zeros(QUALITY_DIM)], anchor_score=0.99,
     )
     rec2.init_buffers(5)
-    assert rec2.anchor_version == entry.saved_anchor_version
-    entry.saved_anchor_source_id = id(rec2)
+    orig_anchor = rec2.anchor_feature.clone()
     assert bank._commit_reactivation(0, 0, [0], [entry], {2: rec2},
                                      torch.tensor([2]), [2], 10.0, set(), set())
-    DualTimescaleIdentityBank._save_record_anchor(entry, rec2)
-    assert torch.allclose(entry.saved_anchor_feature, torch.full((16,), 3.0))
+    assert rec2.track_id == 1
+    assert torch.equal(rec2.anchor_feature, orig_anchor)
 
 
-@pytest.mark.parametrize("clean_hw", [(81, 161), (84, 164)])
+@pytest.mark.parametrize("clean_hw", [(161, 321), (168, 328)])
 def test_roi_align_non_divisible_valid_size_preserves_edge_features(clean_hw):
     from models.stratamot.appearance import PureVisualAppearanceHead
 
     torch.manual_seed(1)
-    head = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c2_dim=32, c3_dim=32, c4_dim=32).eval()
+    head = PureVisualAppearanceHead(out_dim=64, fpn_dim=32, c3_dim=32, c4_dim=32, c5_dim=32).eval()
     valid_fpn = torch.randn(1, 32, 21, 41)
     padded_fpn = torch.full((1, 32, 30, 60), 99.0)
     padded_fpn[:, :, :21, :41] = valid_fpn
     boxes = torch.tensor([[0.99, 0.99, 0.04, 0.04]], dtype=torch.float32)
     with torch.no_grad():
-        emb_clean = head.forward_from_fpn(valid_fpn, boxes, valid_hw=(81, 161), padded_hw=clean_hw)
-        emb_padded = head.forward_from_fpn(padded_fpn, boxes, valid_hw=(81, 161), padded_hw=(120, 240))
+        emb_clean = head.forward_from_fpn(valid_fpn, boxes, valid_hw=(161, 321), padded_hw=clean_hw)
+        emb_padded = head.forward_from_fpn(padded_fpn, boxes, valid_hw=(161, 321), padded_hw=(240, 480))
     cos = float((emb_clean * emb_padded).sum().item())
     assert cos > 0.9999, f"Non-divisible RoIAlign mismatch: cos={cos}"

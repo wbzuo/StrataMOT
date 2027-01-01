@@ -252,18 +252,15 @@ def test_clean_gate_box_rollout_matches_online_updater_and_logs_observability():
 
 
 def test_dormant_bank_consistent_defaults_across_eval_and_evaluate():
-    """Missing DORMANT_ENABLED must return None in BOTH evaluate.py (args=None) and eval.py (args provided)."""
+    """Missing DORMANT_ENABLED must return None whether args is None or empty."""
     empty_args = SimpleNamespace(dormant_enabled=None)
     assert build_dormant_bank({}, args=None) is None
     assert build_dormant_bank({}, args=empty_args) is None
-    # Explicit DORMANT_ENABLED=True uses frozen P0 pure-visual defaults (never old poisoned defaults).
     bank = build_dormant_bank({"DORMANT_ENABLED": True}, args=empty_args)
     assert isinstance(bank, DualTimescaleIdentityBank)
-    assert bank.aux_weight == 0.0
-    assert bank.spatial_vel == 0.0
-    assert bank.spatial_penalty == 0.0
-    assert bank.restore_anchor is False
-    assert bank.restore_query_alpha == 0.0
+    assert not hasattr(bank, "aux_weight")
+    assert not hasattr(bank, "spatial_vel")
+    assert not hasattr(bank, "restore_anchor")
 
 
 def test_gate_foreground_bce_loss_multi_batch_and_non_divisible_hw():

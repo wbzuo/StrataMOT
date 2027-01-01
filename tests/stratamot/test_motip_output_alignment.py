@@ -1,6 +1,6 @@
 import torch
 
-from tools.stratamot.evaluate import inference_settings, mot_rows
+from tools.stratamot.eval import inference_settings, mot_rows
 from utils.box_ops import box_cxcywh_to_xywh
 
 
@@ -26,9 +26,9 @@ def test_motip_output_empty_and_zero_area():
 def test_inference_settings_report_effective_threshold_and_bank():
     cfg = dict(MOTIP_PROTOCOL=True, DORMANT_ENABLED=True, ID_THRESH=0.3)
     assert inference_settings(cfg, True) == dict(
-        motip_protocol=True, assignment_protocol="object-max", id_thresh=0.3, dormant_enabled=True
+        motip_protocol=True, assignment_protocol="hungarian", id_thresh=None, dormant_enabled=True
     )
-    cfg["ASSIGNMENT_PROTOCOL"] = "hungarian"
+    cfg["ASSIGNMENT_PROTOCOL"] = "object-max"
     assert inference_settings(cfg, False) == dict(
-        motip_protocol=True, assignment_protocol="hungarian", id_thresh=None, dormant_enabled=False
+        motip_protocol=True, assignment_protocol="object-max", id_thresh=0.3, dormant_enabled=False
     )

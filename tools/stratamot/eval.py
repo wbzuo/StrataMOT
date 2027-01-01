@@ -1,5 +1,6 @@
 """Multi-GPU strictly causal online evaluator with L3 Read-Only Dormant Identity Bank."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,10 +24,198 @@ from tools.stratamot.build import build_model, load_config, load_stratamot_state
 from tools.stratamot.dormant_bank import (
     add_dormant_arguments, build_dormant_bank, dormant_cli_overrides, resolve_dormant_parameters,
 )
-from tools.stratamot.evaluate import (
-    _iter_sequence_frames, evaluation_provenance, inference_settings, mot_rows, read_summary,
-    split_dataset, trackeval_command,
-)
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def evaluation_provenance(config, checkpoint, root, destination):
+    import yaml
+
+    inference_dtype = str(config.get("INFERENCE_DTYPE", "FP32")).upper()
+    if inference_dtype != "FP32":
+        raise ValueError("Evaluation currently supports INFERENCE_DTYPE=FP32 only")
+    canonical = json.dumps(config, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    destination = Path(destination)
+    (destination / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+    (destination / "config.json").write_text(json.dumps(config, sort_keys=True, indent=2) + "\n")
+    git = dict(commit=None, dirty=None)
+    try:
+        git["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
+                                       capture_output=True, text=True, check=True).stdout.strip()
+        status = subprocess.run(["git", "status", "--porcelain=v1"], cwd=root,
+                                capture_output=True, check=True).stdout
+        git["dirty"] = bool(status)
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return dict(resolved_config="config.yaml",
+                resolved_config_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+                checkpoint_sha256=_file_sha256(checkpoint), inference_dtype="FP32", git=git)
+
+
+def split_dataset(config, split):
+    from data.bft import BFT
+    from data.dancetrack import DanceTrack
+    from data.sportsmot import SportsMOT
+
+    name = config["INFERENCE_DATASET"]
+    classes = {"DanceTrack": DanceTrack, "SportsMOT": SportsMOT, "BFT": BFT}
+    if name not in classes:
+        raise ValueError(f"Evaluation supports DanceTrack/SportsMOT/BFT, got {name}")
+    return classes[name](data_root=config["DATA_ROOT"], split=split, load_annotation=False)
+
+
+def select_sequences(available, requested=None):
+    available = set(available)
+    if requested is None:
+        selected = sorted(available)
+    else:
+        if len(set(requested)) != len(requested):
+            raise ValueError("Sequence subset contains duplicate names")
+        unknown = set(requested) - available
+        if unknown:
+            raise ValueError(f"Unknown evaluation sequences: {sorted(unknown)}")
+        selected = sorted(requested)
+    if not selected:
+        raise ValueError("No evaluation sequences selected")
+    return selected
+
+
+def inference_settings(config, dormant_enabled):
+    from models.stratamot.track_memory import resolve_assignment_protocol
+
+    assignment = resolve_assignment_protocol(config)
+    return {
+        "motip_protocol": bool(config.get("MOTIP_PROTOCOL", True)),
+        "assignment_protocol": assignment,
+        "id_thresh": float(config.get("ID_THRESH", 0.2)) if assignment == "object-max" else None,
+        "dormant_enabled": dormant_enabled,
+    }
+
+
+def mot_rows(frame_number, track_ids, boxes, scores, image_hw, area_threshold=0, *, motip_protocol=True):
+    if frame_number < 1:
+        raise ValueError("MOT frame numbers start at 1")
+    if len(track_ids) != len(boxes) or len(scores) != len(boxes):
+        raise ValueError("Track IDs, boxes and scores must have matching lengths")
+    height, width = image_hw
+    if min(height, width) <= 0:
+        raise ValueError("Image dimensions must be positive")
+    if motip_protocol:
+        from utils.box_ops import box_cxcywh_to_xywh
+
+        xywh = box_cxcywh_to_xywh(boxes) * boxes.new_tensor([width, height, width, height])
+        valid = (boxes[:, 2] * width * boxes[:, 3] * height) > area_threshold
+        return [
+            f"{frame_number},{identity},{x},{y},{w},{h},1,-1,-1,-1\n"
+            for identity, (x, y, w, h), keep in zip(track_ids.tolist(), xywh.tolist(), valid.tolist())
+            if identity >= 0 and keep
+        ]
+    rows = []
+    for identity, box, score in zip(track_ids.tolist(), boxes.detach().cpu().tolist(), scores.detach().cpu().tolist()):
+        if identity < 0:
+            continue
+        cx, cy, bw, bh = box
+        x, y = (cx - bw / 2) * width, (cy - bh / 2) * height
+        bw, bh = bw * width, bh * height
+        if bw <= 0 or bh <= 0 or bw * bh < area_threshold:
+            continue
+        rows.append(f"{frame_number},{identity},{x:.4f},{y:.4f},{bw:.4f},{bh:.4f},{score:.6f},-1,-1,-1\n")
+    return rows
+
+
+def trackeval_command(root, data_root, dataset, split, tracker_dir, seqmap_path, *, parallel_cores=1):
+    return [
+        sys.executable, str(Path(root) / "TrackEval/scripts/run_mot_challenge.py"),
+        "--SPLIT_TO_EVAL", split, "--METRICS", "HOTA", "CLEAR", "Identity",
+        "--GT_FOLDER", str(Path(data_root) / dataset / split),
+        "--SEQMAP_FILE", str(seqmap_path), "--SKIP_SPLIT_FOL", "True",
+        "--TRACKERS_TO_EVAL", "", "--TRACKER_SUB_FOLDER", "",
+        "--USE_PARALLEL", str(parallel_cores > 1), "--NUM_PARALLEL_CORES", str(parallel_cores),
+        "--PLOT_CURVES", "False",
+        "--TRACKERS_FOLDER", str(tracker_dir),
+    ]
+
+
+def read_summary(path):
+    lines = Path(path).read_text().splitlines()
+    if len(lines) < 2:
+        raise ValueError(f"Incomplete TrackEval summary: {path}")
+    names, values = lines[0].split(), lines[1].split()
+    if len(names) != len(values):
+        raise ValueError(f"Malformed TrackEval summary: {path}")
+    return dict(zip(names, map(float, values)))
+
+
+def _iter_sequence_frames(sequence_dataset, limit, num_workers=0):
+    if num_workers > 0 and limit > 1:
+        from torch.utils.data import DataLoader, Dataset, Subset
+        if isinstance(sequence_dataset, Dataset):
+            subset = sequence_dataset if limit == len(sequence_dataset) else Subset(sequence_dataset, range(limit))
+            loader = DataLoader(subset, batch_size=None, num_workers=num_workers, prefetch_factor=2)
+            yield from loader
+            return
+    for index in range(limit):
+        yield sequence_dataset[index]
+
+
+def run_sequence(model, adapter, updater, sequence_dataset, config, device, destination,
+                 max_frames=None, num_workers=0):
+    """Run strictly causal tracking on a single sequence using UnifiedIdentityMemory."""
+    dormant_bank = build_dormant_bank(config)
+    memory = UnifiedIdentityMemory.from_config(config, dormant_bank=dormant_bank)
+    if updater is not None:
+        memory.updater = updater
+    limit = len(sequence_dataset) if max_frames is None else min(len(sequence_dataset), max_frames)
+    area_threshold = float(config.get("AREA_THRESH", 0))
+    image_hw = sequence_dataset.seq_hw()
+    motip_protocol = bool(config.get("MOTIP_PROTOCOL", True))
+    need_roi = (
+        bool(getattr(model, "use_roi_reid", False))
+        and dormant_bank is not None
+        and bool(getattr(dormant_bank, "use_roi_reid", True))
+    )
+    compute_seconds = 0.0
+    start = time.perf_counter()
+    with Path(destination).open("w") as output, torch.no_grad():
+        frames = _iter_sequence_frames(sequence_dataset, limit, num_workers=num_workers)
+        for frame_no, (image, image_path) in enumerate(frames, 1):
+            image = image.to(device)
+            timestamp = frame_no if motip_protocol else int(Path(image_path).stem)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            frame_start = time.perf_counter()
+            det_raw = run_detector_with_backbone_feats(model.detector, image, return_backbone_feats=need_roi)
+            if motip_protocol or area_threshold > 0:
+                detections = adapter.select(det_raw, batch_index=0, image_hw=image_hw, area_threshold=area_threshold)
+            else:
+                detections = adapter.select(det_raw, batch_index=0)
+            features, boxes, scores = detections["features"], detections["boxes"], detections["scores"]
+            det_reid = (model.extract_roi_reid(det_raw, boxes, det_raw["valid_hw"], det_raw["padded_hw"], batch_index=0)
+                        if need_roi else None)
+            state = memory.read(timestamp, device=device, dtype=features.dtype)
+            predictions = model(features, boxes, scores, state)
+            identities = memory.write(model, predictions, features, boxes, scores, timestamp, det_reid=det_reid)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            compute_seconds += time.perf_counter() - frame_start
+            output.writelines(mot_rows(timestamp, identities.cpu(), boxes, scores, image_hw,
+                                       area_threshold=area_threshold, motip_protocol=motip_protocol))
+    elapsed = time.perf_counter() - start
+    stats = {"frames": limit, "sequence_length": len(sequence_dataset), "wall_seconds": elapsed,
+             "compute_seconds": compute_seconds, "fps_including_io": limit / elapsed if elapsed else 0,
+             "fps_model_and_tracker": limit / compute_seconds if compute_seconds else 0}
+    if dormant_bank is not None:
+        stats["dormant_stats"] = {
+            "total_births": dormant_bank.total_births,
+            "total_reactivations": dormant_bank.total_reactivations,
+        }
+    return stats
 
 
 def merge_shard_trackers(out, expected, num_shards):
@@ -77,7 +266,6 @@ def run_shard(args):
 
     area_thresh = float(cfg.get("AREA_THRESH", 0))
     vel_ema = float(cfg.get("VELOCITY_EMA", 0.6)) if args.velocity_ema is None else float(args.velocity_ema)
-    vel_jump_gate = bool(args.velocity_jump_gate or cfg.get("VELOCITY_JUMP_GATE", False))
     reject_bias = float(cfg.get("REJECT_BIAS", 0.0)) if args.reject_bias is None else float(args.reject_bias)
 
     out_dir = Path(args.output_dir)
@@ -102,12 +290,12 @@ def run_shard(args):
         orig_hw = seq_ds.seq_hw()
         bank = build_dormant_bank(cfg, args)
         dormant_enabled = bank is not None
+        need_roi = model_use_roi_reid and dormant_enabled and bool(getattr(bank, "use_roi_reid", True))
         memory = UnifiedIdentityMemory.from_config(
             cfg,
             dormant_bank=bank,
             velocity_ema=vel_ema,
             dual_softmax=bool(args.dual_softmax or cfg.get("DUAL_SOFTMAX", False)),
-            velocity_jump_gate=vel_jump_gate,
             reject_bias=reject_bias,
         )
 
@@ -116,7 +304,7 @@ def run_shard(args):
             for frame_no, (image, image_path) in enumerate(frames, 1):
                 frame_idx = frame_no if motip_protocol else int(Path(image_path).stem)
                 raw = run_detector_with_backbone_feats(
-                    model.detector, image.to(device), return_backbone_feats=model_use_roi_reid
+                    model.detector, image.to(device), return_backbone_feats=need_roi
                 )
                 if motip_protocol or area_thresh > 0:
                     sel = model.detection_adapter.select(raw, batch_index=0, image_hw=orig_hw, area_threshold=area_thresh)
@@ -124,9 +312,9 @@ def run_shard(args):
                     sel = model.detection_adapter.select(raw, batch_index=0)
                 feats, boxes, scores = sel["features"], sel["boxes"], sel["scores"]
                 det_reid = (model.extract_roi_reid(raw, boxes, raw["valid_hw"], raw["padded_hw"], batch_index=0)
-                            if model_use_roi_reid else None)
+                            if need_roi else None)
                 hist = memory.read(frame_idx, device=device, dtype=feats.dtype)
-                out = model(feats, boxes, scores, hist, det_reid=det_reid)
+                out = model(feats, boxes, scores, hist)
                 ids = memory.write(model, out, feats, boxes, scores, frame_idx, det_reid=det_reid)
                 for row in mot_rows(frame_idx, ids.cpu(), boxes, scores, orig_hw,
                                     area_threshold=area_thresh, motip_protocol=motip_protocol):
@@ -182,7 +370,6 @@ def run_multi_gpu(args):
                 *dormant_cli_overrides(args),
                 *(["--dual-softmax"] if args.dual_softmax else []),
                 *(["--velocity-ema", str(args.velocity_ema)] if args.velocity_ema is not None else []),
-                *(["--velocity-jump-gate"] if args.velocity_jump_gate else []),
                 *(["--reject-bias", str(args.reject_bias)] if args.reject_bias is not None else []),
                 "--worker",
             ]
@@ -279,7 +466,6 @@ def main():
     add_dormant_arguments(p)
     p.add_argument("--dual-softmax", action="store_true")
     p.add_argument("--velocity-ema", type=float, default=None)
-    p.add_argument("--velocity-jump-gate", action="store_true")
     p.add_argument("--reject-bias", type=float, default=None)
     p.add_argument("--skip-trackeval", action="store_true")
     p.add_argument("--zip-name", default=None)

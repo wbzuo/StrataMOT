@@ -1,3 +1,0 @@
-# Zero-retraining Hungarian assignment control on top of StrataMOT DanceTrack (default is official object-max).
-SUPER_CONFIG_PATH: ./configs/stratamot/dancetrack.yaml
-ASSIGNMENT_PROTOCOL: hungarian

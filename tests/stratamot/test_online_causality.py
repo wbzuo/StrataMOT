@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from models.stratamot import StrataMOT, TrackUpdater
-from tools.stratamot.evaluate import run_sequence
+from tools.stratamot.eval import run_sequence
 
 
 class Frames(list):

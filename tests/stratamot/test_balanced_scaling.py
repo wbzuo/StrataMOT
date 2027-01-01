@@ -9,7 +9,7 @@ from models.stratamot.relational_layer import segment_attention
 from models.stratamot.temporal_encoder import TrackTemporalEncoder
 from models.stratamot.track_memory import TrackMemory
 from models.stratamot.track_updater import TrackUpdater
-from tools.stratamot.build import load_shared_state_dict, validate_model_config
+from tools.stratamot.build import validate_model_config
 
 
 def _base_cfg(**overrides):
@@ -63,8 +63,12 @@ def test_e1_temporal_ffn_identity_init_masking_and_grad():
     torch.manual_seed(7)
     enc_base = TrackTemporalEncoder(hidden_dim=32, num_heads=4, num_layers=2, use_geom=True, use_read_quality=True, ffn_dim=0)
     torch.manual_seed(7)
+    enc_zero = TrackTemporalEncoder(
+        hidden_dim=32, num_heads=4, num_layers=2, use_geom=True, use_read_quality=True, ffn_dim=128, layer_scale_init=0.0
+    )
+    torch.manual_seed(7)
     enc_ffn = TrackTemporalEncoder(
-        hidden_dim=32, num_heads=4, num_layers=2, use_geom=True, use_read_quality=True, ffn_dim=128
+        hidden_dim=32, num_heads=4, num_layers=2, use_geom=True, use_read_quality=True, ffn_dim=128, layer_scale_init=0.1
     )
     assert enc_ffn.ffns is not None and len(enc_ffn.ffns) == 2
 
@@ -79,24 +83,20 @@ def test_e1_temporal_ffn_identity_init_masking_and_grad():
     )
     times = torch.arange(5, dtype=torch.float32)[None, :].expand(3, 5)
     boxes = torch.rand(3, 5, 4).clamp(0.1, 0.9)
-    qualities = torch.rand(3, 5, 7)
+    qualities = torch.rand(3, 5, 5)
 
+    # LayerScale=0.0 recovers exact identity; LayerScale=0.1 gives immediate non-zero step-1 gradients!
     out_base = enc_base(q, feats, masks, times, 6.0, boxes=boxes, qualities=qualities)
-    out_ffn = enc_ffn(q, feats, masks, times, 6.0, boxes=boxes, qualities=qualities)
-    assert torch.allclose(out_base, out_ffn, atol=1e-5)
+    out_zero = enc_zero(q, feats, masks, times, 6.0, boxes=boxes, qualities=qualities)
+    assert torch.allclose(out_base, out_zero, atol=1e-5)
 
+    out_ffn = enc_ffn(q, feats, masks, times, 6.0, boxes=boxes, qualities=qualities)
     loss = out_ffn.square().mean()
     loss.backward()
-    for blk in enc_ffn.ffns:
-        assert blk[-1].weight.grad is not None and float(blk[-1].weight.grad.abs().max()) > 0.0
-    with torch.no_grad():
-        for blk in enc_ffn.ffns:
-            blk[-1].weight.sub_(0.1 * blk[-1].weight.grad)
-    enc_ffn.zero_grad()
-    out2 = enc_ffn(q.detach(), feats, masks, times, 6.0, boxes=boxes, qualities=qualities)
-    out2.square().mean().backward()
-    for blk in enc_ffn.ffns:
+    for blk, scale in zip(enc_ffn.ffns, enc_ffn.ffn_scales):
         assert blk[0].weight.grad is not None and float(blk[0].weight.grad.abs().max()) > 0.0
+        assert blk[-1].weight.grad is not None and float(blk[-1].weight.grad.abs().max()) > 0.0
+        assert scale.grad is not None and float(scale.grad.abs().max()) > 0.0
         assert torch.isfinite(blk[0].weight.grad).all()
 
 
@@ -166,80 +166,12 @@ def test_e2_decoder_multihead_node_ffn_end_to_end():
             assert torch.isfinite(out_bf16["assoc_logits"]).all()
 
 
-def test_e3_roi_residual_blocks_and_wide_projection():
-    torch.manual_seed(29)
-    head_base = PureVisualAppearanceHead(out_dim=32, fpn_dim=16, c2_dim=16, c3_dim=32, c4_dim=64)
-    torch.manual_seed(29)
-    head_res = PureVisualAppearanceHead(
-        out_dim=32, fpn_dim=16, c2_dim=16, c3_dim=32, c4_dim=64, res_blocks=2, proj_dim=0
-    )
-    head_wide = PureVisualAppearanceHead(
-        out_dim=32, fpn_dim=16, c2_dim=16, c3_dim=32, c4_dim=64, res_blocks=2, proj_dim=64
-    )
-    for mod in (head_res, head_wide):
-        for sub in mod.modules():
-            assert not isinstance(sub, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm))
-    assert head_wide.proj[1].out_features == 64
-    assert head_wide.proj[4].out_features == 32
-
-    raw = {
-        "backbone_c2": torch.randn(1, 16, 16, 20, requires_grad=True),
-        "backbone_c3": torch.randn(1, 32, 8, 10, requires_grad=True),
-        "backbone_c4": torch.randn(1, 64, 4, 5, requires_grad=True),
-    }
-    boxes = torch.tensor([[0.3, 0.3, 0.2, 0.2], [0.7, 0.6, 0.25, 0.3]], dtype=torch.float32)
-
-    emb_base = head_base(raw, boxes, valid_hw=(64, 80), padded_hw=(64, 80))
-    emb_res = head_res(raw, boxes, valid_hw=(64, 80), padded_hw=(64, 80))
-    assert torch.allclose(emb_base, emb_res, atol=1e-5)
-
-    emb_wide, gate = head_wide(raw, boxes, valid_hw=(64, 80), padded_hw=(64, 80), return_gate=True)
-    assert emb_wide.shape == (2, 32)
-    assert torch.allclose(emb_wide.norm(dim=-1), torch.ones(2), atol=1e-5)
-    assert gate.shape == (1, 16, 20)
-    (emb_wide.sum() + gate.mean()).backward()
-    for blk in head_wide.roi_res_blocks:
-        assert blk.gn2.weight.grad is not None and float(blk.gn2.weight.grad.abs().max()) > 0.0
-    assert raw["backbone_c2"].grad is not None and float(raw["backbone_c2"].grad.abs().max()) > 0.0
-
-    with torch.no_grad():
-        emb_empty = head_wide(raw, boxes[:0], valid_hw=(64, 80), padded_hw=(64, 80))
-        assert emb_empty.shape == (0, 32)
-        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
-            emb_bf16 = head_wide(raw, boxes, valid_hw=(64, 80), padded_hw=(64, 80))
-            assert torch.isfinite(emb_bf16).all()
-
-
 def test_validate_model_config_catches_balanced_flags():
     base = _base_cfg()
     for key, val in (
         ("TEMPORAL_FFN_DIM", 128),
         ("DECODER_NODE_HEADS", 4),
         ("DECODER_NODE_FFN_DIM", 128),
-        ("ROI_REID_RES_BLOCKS", 2),
-        ("ROI_REID_PROJ_DIM", 64),
     ):
         with pytest.raises(ValueError, match=key):
             validate_model_config(base, dict(base, **{key: val}))
-
-
-def test_load_shared_state_dict_eliminates_shared_init_drift():
-    torch.manual_seed(3407)
-    base_model = StrataMOT(config=_base_cfg(USE_ROI_REID=True, ROI_REID_FPN_DIM=16))
-    ref_sd = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
-
-    variants = [
-        ("E1", dict(TEMPORAL_FFN_DIM=128), 0, 0),
-        ("E2", dict(DECODER_NODE_HEADS=4, DECODER_NODE_FFN_DIM=128), 8, 0),
-        ("E3", dict(ROI_REID_RES_BLOCKS=2, ROI_REID_PROJ_DIM=64), 5, 0),
-        ("Prune-3", dict(MEMORY_GEOM=False, MEMORY_READ_QUALITY=False), 0, 4),
-    ]
-    for name, overrides, expected_shape_skips, expected_extra_skips in variants:
-        torch.manual_seed(3407)
-        arm = StrataMOT(config=_base_cfg(USE_ROI_REID=True, ROI_REID_FPN_DIM=16, **overrides))
-        stats = load_shared_state_dict(arm, ref_sd)
-        assert len(stats["skipped_shape"]) == expected_shape_skips, name
-        assert len(stats["skipped_extra"]) == expected_extra_skips, name
-        for k, v in arm.state_dict().items():
-            if k in ref_sd and tuple(v.shape) == tuple(ref_sd[k].shape):
-                assert torch.equal(v, ref_sd[k]), f"{name}: shared tensor {k} drifted"

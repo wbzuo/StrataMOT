@@ -7,7 +7,7 @@ from scipy.optimize import linear_sum_assignment
 
 class StructuredAssignment:
     def __init__(self, min_birth_score=0.0, *, bootstrap_empty=False, dual_softmax=False, reject_bias=0.0,
-                 strict_birth=True, protocol="object-max", id_thresh=0.2):
+                 strict_birth=True, protocol="hungarian", id_thresh=0.2):
         if not 0 <= min_birth_score <= 1:
             raise ValueError('min_birth_score must be a probability')
         if protocol not in ("hungarian", "object-max"):
@@ -64,9 +64,32 @@ class StructuredAssignment:
         if birth.shape != (n,) or miss.shape != (m,):
             raise ValueError('Association, birth and miss dimensions must agree')
 
-        assoc_np = assoc.cpu().numpy()
-        birth_np = birth.cpu().numpy()
-        miss_np = miss.cpu().numpy()
+        # Single device-to-host barrier for assoc/birth/miss (+ optional tensor det_scores).
+        score_tensor = det_scores.detach().float() if isinstance(det_scores, torch.Tensor) else None
+        if device.type != 'cpu':
+            parts = [assoc.reshape(-1), birth.reshape(-1), miss.reshape(-1)]
+            if score_tensor is not None and score_tensor.device == device:
+                parts.append(score_tensor.reshape(-1))
+                packed_cpu = torch.cat(parts).cpu()
+                off_a, off_b, off_m = assoc.numel(), birth.numel(), miss.numel()
+                assoc_np = packed_cpu[:off_a].view(n, m).numpy()
+                birth_np = packed_cpu[off_a:off_a + off_b].view(n).numpy()
+                miss_np = packed_cpu[off_a + off_b:off_a + off_b + off_m].view(m).numpy()
+                scores_np = packed_cpu[off_a + off_b + off_m:].view_as(score_tensor).numpy()
+            else:
+                packed_cpu = torch.cat(parts).cpu()
+                off_a, off_b = assoc.numel(), birth.numel()
+                assoc_np = packed_cpu[:off_a].view(n, m).numpy()
+                birth_np = packed_cpu[off_a:off_a + off_b].view(n).numpy()
+                miss_np = packed_cpu[off_a + off_b:].view(m).numpy()
+                scores_np = (score_tensor.cpu().numpy() if score_tensor is not None
+                             else (np.asarray(det_scores, dtype=np.float32) if det_scores is not None else None))
+        else:
+            assoc_np = assoc.numpy()
+            birth_np = birth.numpy()
+            miss_np = miss.numpy()
+            scores_np = (score_tensor.cpu().numpy() if score_tensor is not None
+                         else (np.asarray(det_scores, dtype=np.float32) if det_scores is not None else None))
         reject_np = np.full(n, self.reject_bias, dtype=np.float32)
 
         if not np.isfinite(birth_np).all() or not np.isfinite(miss_np).all():
@@ -75,10 +98,7 @@ class StructuredAssignment:
             raise ValueError('Association logits may contain only finite values or -inf')
 
         available_birth = np.ones(n, dtype=bool)
-        if det_scores is not None:
-            scores_np = (det_scores.detach().float().cpu().numpy()
-                         if isinstance(det_scores, torch.Tensor)
-                         else np.asarray(det_scores, dtype=np.float32))
+        if scores_np is not None:
             if scores_np.shape != (n,) or not np.isfinite(scores_np).all():
                 raise ValueError('Detection scores must be finite and align with detections')
             available_birth = (scores_np > np.float32(self.min_birth_score) if self.strict_birth

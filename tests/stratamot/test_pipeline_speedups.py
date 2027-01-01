@@ -64,7 +64,7 @@ def test_all_valid_fast_path_and_last_box_reuse_match_raw_dict():
     f2 = f1.detach().clone().requires_grad_(True)
     boxes = torch.rand(8, 4).clamp(0.1, 0.8)
     scores = torch.full((8,), 0.85)
-    h_fast = mem.as_dict(5.0, device=f1.device, dtype=f1.dtype, include_reid=False)
+    h_fast = mem.as_dict(5.0, device=f1.device, dtype=f1.dtype)
     h_raw = {k: v for k, v in h_fast.items() if k != "all_valid"}
 
     o_fast = model(f1, boxes, scores, h_fast)
@@ -99,7 +99,7 @@ def test_batched_context_fast_mode_matches_full_mode():
             "features": torch.randn(n_det, 24),
             "boxes": torch.rand(n_det, 4).clamp(0.1, 0.8),
             "scores": torch.full((n_det,), 0.8),
-            "history": mem.as_dict(t_now, torch.device("cpu"), torch.float32, include_reid=False),
+            "history": mem.as_dict(t_now, torch.device("cpu"), torch.float32),
             "forced": None,
             "det_reid": None,
         })

@@ -28,15 +28,30 @@ from tools.stratamot.criterion import StrataMOTCriterion
 from tools.stratamot.parallel_engine import compute_clip_parallel
 
 
-def _flat_grad_vector(params, loss, *, retain_graph=True):
+def _classify_detr_param(name: str) -> str:
+    if "backbone.0.body.layer4" in name:
+        return "bb4"
+    if "backbone.0.body.layer2" in name or "backbone.0.body.layer3" in name:
+        return "bb23"
+    if "reference_points" in name or "sampling_offsets" in name:
+        return "linproj"
+    return "trans"
+
+
+def _grad_vectors_by_group(named_params, loss, *, retain_graph=True):
     if not torch.is_tensor(loss) or not loss.requires_grad:
-        return None
+        return None, {}
+    params = [p for _, p in named_params]
     grads = torch.autograd.grad(loss, params, retain_graph=retain_graph, allow_unused=True)
-    parts = [
-        (g.detach().float().reshape(-1) if g is not None else torch.zeros(p.numel(), dtype=torch.float32, device=p.device))
-        for p, g in zip(params, grads)
-    ]
-    return torch.cat(parts, dim=0)
+    all_parts = []
+    grp_parts = {"bb23": [], "bb4": [], "linproj": [], "trans": []}
+    for (name, p), g in zip(named_params, grads):
+        vec = g.detach().float().reshape(-1) if g is not None else torch.zeros(p.numel(), dtype=torch.float32, device=p.device)
+        all_parts.append(vec)
+        grp_parts[_classify_detr_param(name)].append(vec)
+    flat = torch.cat(all_parts, dim=0)
+    by_grp = {k: (torch.cat(v, dim=0) if v else None) for k, v in grp_parts.items()}
+    return flat, by_grp
 
 
 def _cosine(a, b):
@@ -52,7 +67,7 @@ def _cosine(a, b):
 def probe_batch_gradients(model, batch, detector_criterion, criterion, config, *, seed=42):
     """Run controlled identical-RNG single-term forward passes to isolate each loss's gradient on DETR."""
     del criterion
-    detr_params = [p for p in model.detector.parameters() if p.requires_grad]
+    named_detr_params = [(n, p) for n, p in model.detector.named_parameters() if p.requires_grad]
     zero_track = dict(
         ID_LOSS_WEIGHT=0.0,
         COL_ASSOC_LOSS_WEIGHT=0.0,
@@ -71,8 +86,7 @@ def probe_batch_gradients(model, batch, detector_criterion, criterion, config, *
         "track": dict(config, DETR_LOSS_WEIGHT=0.0, QUERY_SUPCON_WEIGHT=0.0,
                       ROI_REID_LOSS_WEIGHT=0.0, ROI_REID_FG_BCE_WEIGHT=0.0),
     }
-    vecs = {}
-    losses = {}
+    vecs, grp_vecs, losses = {}, {}, {}
     for name, cfg_term in terms.items():
         random.seed(seed)
         np.random.seed(seed)
@@ -85,7 +99,7 @@ def probe_batch_gradients(model, batch, detector_criterion, criterion, config, *
             model, batch, detector_criterion, crit_t, cfg_term, epoch=0, run_diagnostics=False
         )
         losses[name] = float(loss.detach().item())
-        vecs[name] = _flat_grad_vector(detr_params, loss, retain_graph=False)
+        vecs[name], grp_vecs[name] = _grad_vectors_by_group(named_detr_params, loss, retain_graph=False)
 
     norms = {k: (float(v.norm().item()) if v is not None else 0.0) for k, v in vecs.items()}
     cos = {
@@ -97,7 +111,18 @@ def probe_batch_gradients(model, batch, detector_criterion, criterion, config, *
         "ratio(reid/det)": norms["reid"] / max(norms["det"], 1e-12),
         "ratio(track/det)": norms["track"] / max(norms["det"], 1e-12),
     }
-    return {"losses": losses, "grad_norms": norms, "relations": cos}
+    submodules = {}
+    for grp in ("bb23", "bb4", "linproj", "trans"):
+        gn = {k: (float(grp_vecs[k][grp].norm().item()) if grp_vecs[k].get(grp) is not None else 0.0) for k in terms}
+        submodules[grp] = {
+            **gn,
+            "ratio(qsc/det)": gn["qsc"] / max(gn["det"], 1e-12),
+            "ratio(reid/det)": gn["reid"] / max(gn["det"], 1e-12),
+            "ratio(track/det)": gn["track"] / max(gn["det"], 1e-12),
+            "cos(det,reid)": _cosine(grp_vecs["det"].get(grp), grp_vecs["reid"].get(grp)),
+            "cos(det,qsc)": _cosine(grp_vecs["det"].get(grp), grp_vecs["qsc"].get(grp)),
+        }
+    return {"losses": losses, "grad_norms": norms, "relations": cos, "submodules": submodules}
 
 
 def main():
@@ -154,6 +179,16 @@ def main():
             vals = [r[section][k] for r in records if not np.isnan(r[section][k])]
             if vals:
                 summary["summary"][section][k] = {
+                    "mean": round(statistics.mean(vals), 4),
+                    "median": round(statistics.median(vals), 4),
+                }
+    summary["summary"]["submodules"] = {}
+    for grp in records[0].get("submodules", {}):
+        summary["summary"]["submodules"][grp] = {}
+        for k in records[0]["submodules"][grp]:
+            vals = [r["submodules"][grp][k] for r in records if not np.isnan(r["submodules"][grp][k])]
+            if vals:
+                summary["summary"]["submodules"][grp][k] = {
                     "mean": round(statistics.mean(vals), 4),
                     "median": round(statistics.median(vals), 4),
                 }

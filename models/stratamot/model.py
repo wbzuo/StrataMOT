@@ -1,16 +1,16 @@
-"""StrataMOT: Decoupled Three-Layer Identity Memory & Competition-Aware Sparse Bipartite Tracker."""
+"""StrataMOT: Decoupled Three-Layer Identity Memory & Interleaved Sparse Bipartite Tracker."""
 import math
 import torch
 from torch import nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
-from .appearance import PureVisualAppearanceHead, pairwise_box_iou
+from .appearance import PureVisualAppearanceHead
 from .candidate_builder import CandidateBuilder
 from .detection_adapter import DetectionAdapter
 from .geometry import pair_geometry
-from .relational_layer import UnifiedRelationalLayer
-from .temporal_encoder import TrackTemporalEncoder
+from .relational_layer import UnifiedRelationalLayer, build_group_pack
+from .temporal_encoder import TrackTemporalEncoder, build_history_pack, build_track_edge_pack
 from .track_memory import last_valid_indices
 
 
@@ -129,7 +129,6 @@ class StrataMOT(nn.Module):
         cfg = dict(config or {})
         self.config = cfg
 
-        # Inherit shared dimensions directly from official MOTIP / Deformable DETR keys.
         self.hidden_dim = dim = int(cfg.get("DETR_HIDDEN_DIM", cfg.get("FEATURE_DIM", hidden_dim)))
         heads = int(cfg.get("DETR_NUM_HEADS", 8))
         ffn_dim = int(cfg.get("DETR_DIM_FEEDFORWARD", 1024))
@@ -140,6 +139,7 @@ class StrataMOT(nn.Module):
         self.decoder_node_heads = int(cfg.get("DECODER_NODE_HEADS", heads))
         self.decoder_node_ffn_dim = int(cfg.get("DECODER_NODE_FFN_DIM", ffn_dim))
         self.decoder_node_self_attn = bool(cfg.get("DECODER_NODE_SELF_ATTN", True))
+        self.layer_scale_init = float(cfg.get("LAYER_SCALE_INIT", 0.1))
 
         if dim < 1 or heads < 1 or dim % heads:
             raise ValueError("DETR_HIDDEN_DIM must be positive and divisible by DETR_NUM_HEADS")
@@ -148,11 +148,10 @@ class StrataMOT(nn.Module):
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("DETR_DROPOUT must be in [0, 1)")
 
-        # Core StrataMOT flags (all v2 defaults active out of the box).
         self.use_history = bool(cfg.get("USE_HISTORY", True))
         self.use_motion = bool(cfg.get("USE_MOTION", True))
         self.recursive_query = bool(cfg.get("RECURSIVE_QUERY", True))
-        self.l1_decoupled_state = bool(cfg.get("L1_DECOUPLED_STATE", True))
+        self.l1_decoupled_state = True
         self.use_clean_residual_gate = bool(cfg.get("CLEAN_RESIDUAL_GATE", True))
         self.use_clean_gate_box = bool(cfg.get("CLEAN_GATE_BOX", True)) and self.use_clean_residual_gate
         self.clean_gate_init_bias = float(cfg.get("CLEAN_GATE_INIT_BIAS", 1.5))
@@ -168,11 +167,10 @@ class StrataMOT(nn.Module):
         self.use_qsc_orth = bool(cfg.get("QUERY_SUPCON_ORTH", True))
 
         self.use_roi_reid = bool(cfg.get("USE_ROI_REID", True))
-        self.use_pair_reid = bool(cfg.get("USE_PAIR_REID", False))
         self.roi_reid_detach_backbone = bool(cfg.get("ROI_REID_DETACH_BACKBONE", False))
 
         self.motion_damping = str(cfg.get("MOTION_DAMPING", "adaptive")).strip().lower()
-        if self.motion_damping not in ("none", "scalar", "adaptive"):
+        if self.motion_damping not in ("none", "adaptive"):
             raise ValueError(f"Unsupported MOTION_DAMPING: {self.motion_damping!r}")
         self.motion_damping_init_bias = float(cfg.get("MOTION_DAMPING_INIT_BIAS", 0.85))
 
@@ -190,20 +188,21 @@ class StrataMOT(nn.Module):
         self.write_time = mlp(1, dim, dim) if self.recursive_query else None
         self.query_gru = nn.GRUCell(dim, dim) if self.recursive_query else None
 
-        # L1/L2 Clean Residual Writeback Gate: 4 real non-zero signals when decoupled (iou, score, jump, app_sim).
-        self.clean_gate_columns = (0, 1, 5, 6) if self.l1_decoupled_state else (0, 1, 2, 3, 5, 6)
+        # L1/L2 Clean Residual Writeback Gate: 4 orthogonal signals (max_other_iou, det_score, motion_jump, app_sim).
+        self.clean_gate_columns = (0, 1, 2, 3)
         if self.use_clean_residual_gate:
             self.clean_write_gate = nn.Sequential(
                 nn.Linear(len(self.clean_gate_columns), dim // 4),
                 nn.ReLU(),
                 nn.Linear(dim // 4, 1),
             )
-            nn.init.zeros_(self.clean_write_gate[-1].weight)
+            nn.init.normal_(self.clean_write_gate[-1].weight, std=0.01)
             nn.init.constant_(self.clean_write_gate[-1].bias, self.clean_gate_init_bias)
         else:
             self.clean_write_gate = None
 
-        # L2 Temporal Memory Reader
+        # L2 Temporal Memory Reader (shared time encoder + per-layer quality biases + LayerScale FFN)
+        temp_enc_ckpt = bool(cfg.get("TEMP_ENC_CKPT", cfg.get("PAIR_HIST_CKPT", False)))
         self.temporal_encoder = (
             TrackTemporalEncoder(
                 dim, heads, temporal_layers,
@@ -213,22 +212,21 @@ class StrataMOT(nn.Module):
                 use_clean_anchor=self.use_memory_clean_anchor,
                 dropout=self.dropout,
                 ffn_dim=temporal_ffn_dim,
+                use_checkpoint=temp_enc_ckpt,
+                layer_scale_init=self.layer_scale_init,
             )
             if self.use_history else None
         )
 
-        # Adaptive Damped Motion Predictor
-        self.motion_state = mlp(dim + 8, dim, dim)
+        # Adaptive Damped 2D Center-Velocity Motion Predictor (box-size normalized delta, zero w/h collapse)
+        self.motion_state = mlp(dim + 6, dim, dim)
         self.motion_delta = nn.Linear(dim, 4)
-        nn.init.zeros_(self.motion_delta.weight)
+        nn.init.normal_(self.motion_delta.weight, std=0.01)
         nn.init.zeros_(self.motion_delta.bias)
-        self.motion_damp_logit = None
         self.motion_damp_head = None
-        if self.use_motion and self.motion_damping == "scalar":
-            self.motion_damp_logit = nn.Parameter(torch.tensor(self.motion_damping_init_bias, dtype=torch.float32))
-        elif self.use_motion and self.motion_damping == "adaptive":
-            self.motion_damp_head = nn.Linear(dim + 4, 1)
-            nn.init.zeros_(self.motion_damp_head.weight)
+        if self.use_motion and self.motion_damping == "adaptive":
+            self.motion_damp_head = nn.Linear(dim + 2, 1)
+            nn.init.normal_(self.motion_damp_head.weight, std=0.01)
             nn.init.constant_(self.motion_damp_head.bias, self.motion_damping_init_bias)
 
         self.track_query, self.track_motion, self.track_geometry = (
@@ -236,9 +234,9 @@ class StrataMOT(nn.Module):
         )
         self.track_norm = nn.LayerNorm(dim)
 
-        # Coarse Bipartite Scorer with Learnable Cosine Temperature Scale
+        # Coarse Bipartite Scorer with Learnable Cosine Temperature Scale (6D pair geometry: dx,dy,dlogw,dlogh,IoU,GIoU)
         self.coarse_d, self.coarse_t = nn.Linear(dim, dim), nn.Linear(dim, dim)
-        self.coarse_geometry = mlp(5, 1, dim)
+        self.coarse_geometry = mlp(6, 1, dim)
         if self.use_coarse_logit_scale:
             scale_init = float(cfg.get("COARSE_LOGIT_SCALE_INIT", 10.0))
             self.coarse_logit_scale = nn.Parameter(torch.tensor(math.log(max(scale_init, 1e-3)), dtype=torch.float32))
@@ -246,40 +244,21 @@ class StrataMOT(nn.Module):
             self.coarse_logit_scale = None
         self.candidate_builder = CandidateBuilder(cfg.get("TOPK_DET", 16), cfg.get("TOPK_TRACK", 16))
 
-        # Pair Encoder & Detection-Conditioned L2 History Cross-Attention
+        # Slimmed orthogonal pair features: 9D = pair_geom(6) + norm_vel_delta(2) + log1p(gap)(1)
         self.pair_d, self.pair_t, self.pair_geometry = (
-            nn.Linear(dim, dim), nn.Linear(dim, dim), mlp(11, dim, dim)
+            nn.Linear(dim, dim), nn.Linear(dim, dim), mlp(9, dim, dim)
         )
         self.pair_norm = nn.LayerNorm(dim)
-        self.pair_hist_heads = heads
-        self.pair_hist_head_dim = dim // heads
-        if self.use_pair_history_cross_attn:
-            self.pair_hist_q = nn.Linear(2 * dim, dim)
-            self.pair_hist_k = nn.Linear(dim, dim)
-            self.pair_hist_v = nn.Linear(dim, dim)
-            self.pair_hist_norm = nn.LayerNorm(dim)
-            self.pair_hist_out = nn.Linear(dim, dim)
-            nn.init.zeros_(self.pair_hist_out.weight)
-            nn.init.zeros_(self.pair_hist_out.bias)
-        else:
-            self.pair_hist_q = self.pair_hist_k = self.pair_hist_v = None
-            self.pair_hist_norm = self.pair_hist_out = None
 
-        # L3 Pure-Visual Appearance Head (physically isolated from active association by default)
+        # L3 Pure-Visual Appearance Head (C3/C4/C5 stride-8, strictly isolated from active association)
         if self.use_roi_reid:
             self.appearance = PureVisualAppearanceHead(
                 out_dim=dim,
                 fpn_dim=int(cfg.get("ROI_REID_FPN_DIM", 128)),
-                res_blocks=int(cfg.get("ROI_REID_RES_BLOCKS", 0)),
-                proj_dim=int(cfg.get("ROI_REID_PROJ_DIM", 0)),
                 use_checkpoint=bool(cfg.get("ROI_REID_CKPT", True)),
             )
-        if self.use_pair_reid:
-            self.pair_reid = nn.Linear(5, dim)
-            nn.init.zeros_(self.pair_reid.weight)
-            nn.init.zeros_(self.pair_reid.bias)
 
-        # Sparse Bipartite Relational Decoder
+        # Sparse Bipartite Relational Decoder with per-layer interleaved L2 history + null-key aggregation
         self.layers = nn.ModuleList(
             UnifiedRelationalLayer(
                 dim, heads, ffn_dim,
@@ -287,11 +266,14 @@ class StrataMOT(nn.Module):
                 node_heads=self.decoder_node_heads,
                 node_ffn_dim=self.decoder_node_ffn_dim,
                 use_node_self_attn=self.decoder_node_self_attn,
+                use_pair_hist=self.use_pair_history_cross_attn,
+                use_read_quality=self.use_memory_read_quality,
+                layer_scale_init=self.layer_scale_init,
             )
             for _ in range(layers)
         )
 
-        # Association & Competition-Aware Birth/Miss Heads (URAD-A)
+        # Association & Competition-Aware Birth/Miss Heads
         self.association_head = mlp(3 * dim, 1, dim)
         extra_comp = 4 if self.comp_head else 0
         self.birth_head = mlp(dim + 1 + extra_comp, 1, dim)
@@ -310,38 +292,32 @@ class StrataMOT(nn.Module):
 
     def _damping_gamma(self, queries, velocities):
         """Return per-track FP32 damping factor gamma in (0, 1), or None when damping is off."""
-        if self.motion_damping == "scalar" and self.motion_damp_logit is not None:
-            logit = self.motion_damp_logit.float().clamp(-6.0, 6.0).expand(len(queries))
-        elif self.motion_damping == "adaptive" and self.motion_damp_head is not None:
+        if self.motion_damping == "adaptive" and self.motion_damp_head is not None:
             w_dtype = self.motion_damp_head.weight.dtype
-            inp = torch.cat((queries.to(dtype=w_dtype), velocities.to(dtype=w_dtype)), dim=-1)
+            inp = torch.cat((queries.to(dtype=w_dtype), velocities[..., :2].to(dtype=w_dtype)), dim=-1)
             logit = self.motion_damp_head(inp).float().squeeze(-1).clamp(-6.0, 6.0)
-        else:
-            return None
-        return torch.sigmoid(logit)
+            return torch.sigmoid(logit)
+        return None
 
     def _damped_horizon(self, gap, queries, velocities):
         """Numerically stable FP32 effective horizon (1 - gamma^gap)/(1 - gamma): exact 0 at gap=0, 1 at gap=1."""
-        if self.motion_damping == "scalar" and self.motion_damp_logit is not None:
-            logit = self.motion_damp_logit.float().clamp(-6.0, 6.0).expand(len(gap))
-        elif self.motion_damping == "adaptive" and self.motion_damp_head is not None:
+        if self.motion_damping == "adaptive" and self.motion_damp_head is not None:
             w_dtype = self.motion_damp_head.weight.dtype
-            inp = torch.cat((queries.to(dtype=w_dtype), velocities.to(dtype=w_dtype)), dim=-1)
+            inp = torch.cat((queries.to(dtype=w_dtype), velocities[..., :2].to(dtype=w_dtype)), dim=-1)
             logit = self.motion_damp_head(inp).float().squeeze(-1).clamp(-6.0, 6.0)
-        else:
-            return gap.float()
-        log_gamma = F.logsigmoid(logit)
-        one_minus_gamma = torch.sigmoid(-logit)
-        return -torch.expm1(gap.float() * log_gamma) / one_minus_gamma
+            log_gamma = F.logsigmoid(logit)
+            one_minus_gamma = torch.sigmoid(-logit)
+            return -torch.expm1(gap.float() * log_gamma) / one_minus_gamma
+        return gap.float()
 
-    def update_query(self, features, boxes, gaps, track_nodes, quality=None, prev_queries=None):
+    def update_query(self, features, boxes, gaps, track_nodes, quality=None, prev_queries=None, *, write_alpha=None):
         if not self.recursive_query:
             return self.init_query(features, boxes)
         gaps = torch.as_tensor(gaps, device=features.device, dtype=torch.float32).reshape(-1, 1)
         x = self.write_feature(features) + self.write_box(boxes.float()) + self.write_time(torch.log1p(gaps.clamp_min(0)))
         updated = self.query_gru(x, track_nodes)
-        if self.use_clean_residual_gate and quality is not None:
-            alpha = self.compute_clean_write_gate(quality).to(updated.dtype)
+        if self.use_clean_residual_gate and (write_alpha is not None or quality is not None):
+            alpha = (write_alpha if write_alpha is not None else self.compute_clean_write_gate(quality)).to(updated.dtype)
             base_state = prev_queries.to(updated.dtype) if prev_queries is not None else track_nodes
             return base_state + alpha * (updated - base_state)
         return updated
@@ -363,8 +339,8 @@ class StrataMOT(nn.Module):
         if not m:
             empty_b = hist_boxes.new_empty((0, 4))
             if return_aux:
-                return q, empty_b, empty_b, empty_b, hist_boxes.new_empty((0,))
-            return q, empty_b, empty_b
+                return q, empty_b, empty_b, hist_boxes.new_empty((0,)), None
+            return q, empty_b
         if hist_boxes.shape[1] < 1 or (not memory.get("all_valid", False) and (~memory["masks"]).any(-1).logical_not().any()):
             raise ValueError("Every active track must have at least one actual observation")
         last = last_valid_indices(memory["masks"]) if last_idx is None else last_idx
@@ -372,32 +348,46 @@ class StrataMOT(nn.Module):
         last_box = hist_boxes[rows, last]
         last_time = memory["times"][rows, last]
         gap = (torch.as_tensor(memory["current_time"], device=q.device, dtype=torch.float32) - last_time.float()).clamp_min(0)
+        vel_xy = memory["velocities"][..., :2].float()
         if self.use_motion:
-            vel = memory["velocities"].float()
-            eff_gap = self._damped_horizon(gap, q, vel) if self.motion_damping != "none" else gap
-            base_box = last_box + vel * eff_gap[:, None]
+            eff_gap = self._damped_horizon(gap, q, vel_xy) if self.motion_damping != "none" else gap
+            pred_xy = last_box[:, :2] + vel_xy * eff_gap[:, None]
+            base_box = torch.cat((pred_xy, last_box[:, 2:].clamp_min(1e-4)), dim=-1)
         else:
-            base_box = last_box
-        base_box = torch.cat((base_box[:, :2], base_box[:, 2:].clamp_min(1e-5)), -1)
+            base_box = torch.cat((last_box[:, :2], last_box[:, 2:].clamp_min(1e-4)), dim=-1)
+
+        # Build shared L2 history pack once (reused by TrackTemporalEncoder AND all decoder PairHistoryCrossAttn layers).
+        hist_pack = None
+        if self.use_history or self.use_pair_history_cross_attn:
+            time_enc = self.temporal_encoder.time if self.temporal_encoder is not None else None
+            hist_pack = build_history_pack(
+                memory, time_enc=time_enc,
+                use_clean_anchor=self.use_memory_clean_anchor,
+                use_alpha_bias=self.use_clean_residual_gate,
+            )
+
         query = self.query_norm(q + self.query_geometry(base_box) + self.query_time(torch.log1p(gap)[:, None]))
         if self.use_history:
             query = self.temporal_encoder(
                 query, memory["features"], memory["masks"], memory["times"], memory["current_time"],
                 boxes=memory.get("boxes"), qualities=memory.get("qualities"), anchor=memory,
-                last_idx=last, last_box=last_box,
+                last_idx=last, last_box=last_box, hist_pack=hist_pack,
+                use_alpha_bias=self.use_clean_residual_gate,
             )
         if self.use_motion:
-            motion = self.motion_state(torch.cat((query, base_box, memory["velocities"].float()), -1))
-            boxes = base_box + 0.1 * self.motion_delta(motion).float().tanh()
-            boxes = torch.cat((boxes[:, :2], boxes[:, 2:].clamp_min(1e-5)), -1)
+            motion = self.motion_state(torch.cat((query, base_box, vel_xy), -1))
+            delta = self.motion_delta(motion).float()
+            pred_wh = base_box[:, 2:].clamp_min(1e-4)
+            out_xy = base_box[:, :2] + 0.5 * pred_wh * delta[:, :2].tanh()
+            out_wh = (pred_wh * (0.25 * delta[:, 2:].tanh()).exp()).clamp(1e-4, 2.0)
+            boxes = torch.cat((out_xy, out_wh), dim=-1)
             motion_embedding = self.track_motion(motion)
         else:
             boxes, motion_embedding = base_box, torch.zeros_like(query)
-        logvar = torch.full_like(base_box, -4.0)
         tracks = self.track_norm(self.track_query(query) + motion_embedding + self.track_geometry(boxes))
         if return_aux:
-            return tracks, boxes, logvar, last_box, gap
-        return tracks, boxes, logvar
+            return tracks, boxes, last_box, gap, hist_pack
+        return tracks, boxes
 
     def project_qsc(self, features):
         """Orth-QSC: project detector queries into the orthogonal complement of class_embed.weight."""
@@ -427,12 +417,14 @@ class StrataMOT(nn.Module):
             detach_backbone=self.roi_reid_detach_backbone,
         )
 
-    def extract_roi_reid_batch(self, raw_outputs, boxes_list, valid_hw_list, padded_hw, batch_indices=None):
+    def extract_roi_reid_batch(self, raw_outputs, boxes_list, valid_hw_list, padded_hw, batch_indices=None,
+                               *, return_gate=False):
         if not self.use_roi_reid:
-            return [None] * len(boxes_list)
+            empty = [None] * len(boxes_list)
+            return (empty, empty) if return_gate else empty
         return self.appearance.forward_batch(
             raw_outputs, boxes_list, valid_hw_list, padded_hw, batch_indices=batch_indices,
-            detach_backbone=self.roi_reid_detach_backbone,
+            detach_backbone=self.roi_reid_detach_backbone, return_gate=return_gate,
         )
 
     def _should_checkpoint_decoder(self, num_edges: int) -> bool:
@@ -443,245 +435,68 @@ class StrataMOT(nn.Module):
             and bool(self.config.get("USE_DECODER_CHECKPOINT", True))
         )
 
-    def _build_pair_features(self, d, t, det_boxes, det_scores, motion_boxes, last_box, track_gap,
-                             memory, di, ti, pair_geom):
+    def _build_pair_features(self, d, t, det_boxes, motion_boxes, last_box, track_gap, memory, di, ti, pair_geom):
         if len(di) == 0:
             return d.new_empty((0, self.hidden_dim))
-        delta = det_boxes[di] - motion_boxes[ti].float()
-        mahalanobis = (delta.square().sum(-1) * math.exp(4.0)).clamp_max(1e4)
-        age = memory["ages"][ti].float()
-        gap = track_gap.clamp_min(1)
+        gap = track_gap.clamp_min(1.0)
+        pred_h = motion_boxes[ti, 3:4].detach().float().clamp_min(1e-3)
         observed_velocity = (det_boxes[di, :2] - last_box[ti, :2]) / gap[ti, None]
-        velocity_delta = (observed_velocity - memory["velocities"][ti, :2].float()
-                          if self.use_motion else torch.zeros_like(observed_velocity))
+        vel_delta_norm = (
+            ((observed_velocity - memory["velocities"][ti, :2].float()) / pred_h).clamp(-5.0, 5.0)
+            if self.use_motion else torch.zeros_like(observed_velocity)
+        )
         raw = torch.cat((
             pair_geom,
-            torch.log1p(mahalanobis)[:, None],
-            velocity_delta,
+            vel_delta_norm,
             torch.log1p(gap[ti])[:, None],
-            torch.log1p(age)[:, None],
-            det_scores[di, None],
         ), dim=-1)
         return self.pair_d(d)[di] + self.pair_t(t)[ti] + self.pair_geometry(raw)
 
-    def _run_decoder_layers(self, d, t, h, pairs, det_stream_ids=None, track_stream_ids=None):
+    def _run_decoder_layers(self, d, t, h, pairs, det_boxes, hist_pack,
+                            det_stream_ids=None, track_stream_ids=None, det_pack=None, track_pack=None):
+        if self.decoder_node_self_attn:
+            if det_pack is None and det_stream_ids is not None:
+                det_pack = build_group_pack(det_stream_ids)
+            if track_pack is None and track_stream_ids is not None:
+                track_pack = build_group_pack(track_stream_ids)
+        ti_pack = (
+            build_track_edge_pack(pairs[:, 1], len(t))
+            if (self.use_pair_history_cross_attn and hist_pack is not None and len(pairs) > 0)
+            else None
+        )
         use_ckpt = self._should_checkpoint_decoder(len(pairs))
+        hk = hist_pack["k_time"] if hist_pack is not None else None
+        hv = hist_pack["v_raw"] if hist_pack is not None else None
+        hb = hist_pack["hist_boxes"] if hist_pack is not None else None
+        hq = hist_pack["q_seq"] if hist_pack is not None else None
+        hla = hist_pack["log_alpha_bias"] if hist_pack is not None else None
+
         for layer in self.layers:
             if use_ckpt:
-                d, t, h = _grad_checkpoint(
-                    lambda d_, t_, h_, _l=layer: _l(
+                def _layer_fn(d_, t_, h_, hk_, hv_, hb_, hq_, hla_, _l=layer):
+                    hp = (
+                        dict(hist_pack, k_time=hk_, v_raw=hv_, hist_boxes=hb_, q_seq=hq_, log_alpha_bias=hla_)
+                        if hist_pack is not None else None
+                    )
+                    return _l(
                         d_, t_, h_, pairs,
                         det_stream_ids=det_stream_ids, track_stream_ids=track_stream_ids,
-                    ),
-                    d, t, h, use_reentrant=False,
-                )
+                        det_pack=det_pack, track_pack=track_pack,
+                        det_boxes=det_boxes, hist_pack=hp, ti_pack=ti_pack,
+                    )
+                d, t, h = _grad_checkpoint(_layer_fn, d, t, h, hk, hv, hb, hq, hla, use_reentrant=False)
             else:
                 d, t, h = layer(
                     d, t, h, pairs,
                     det_stream_ids=det_stream_ids, track_stream_ids=track_stream_ids,
+                    det_pack=det_pack, track_pack=track_pack,
+                    det_boxes=det_boxes, hist_pack=hist_pack, ti_pack=ti_pack,
                 )
         return d, t, h
 
-    def _pair_history_cross_attn_tensors(
-        self, d, h, di, ti, features, masks, times, ct, q_seq,
-        anc_feat, anc_time, anc_valid, anc_qual, all_valid: bool,
-    ):
-        m, _, dim = features.shape
-        if all_valid:
-            valid_row = None
-            safe_masks = masks
-        else:
-            valid_row = (~masks).any(-1)
-            safe_masks = masks.clone()
-            safe_masks[~valid_row, 0] = False
-
-        history = features.masked_fill(masks[..., None], 0)
-        ct_2d = ct[:, None] if ct.ndim == 1 else ct
-        delta = (ct_2d - times).clamp_min(0.0)
-        if self.temporal_encoder is not None:
-            k_raw = history + self.temporal_encoder.time(torch.log1p(delta)[..., None].to(history.dtype))
-        else:
-            k_raw = history
-        v_raw = history
-        k_raw = k_raw.masked_fill(masks[..., None], 0)
-
-        if self.use_memory_clean_anchor and anc_feat is not None:
-            anc_feat_t = anc_feat.to(dtype=history.dtype)
-            anc_time_t = anc_time.to(device=times.device, dtype=torch.float32)
-            anc_valid_t = anc_valid.to(device=times.device, dtype=torch.bool)
-            anc_delta = (ct - anc_time_t).clamp_min(0.0)
-            anc_k = (anc_feat_t + self.temporal_encoder.time(torch.log1p(anc_delta)[:, None].to(history.dtype))
-                     if self.temporal_encoder is not None else anc_feat_t)
-            anc_mask = (~anc_valid_t) if all_valid else ~(anc_valid_t & valid_row)
-            anc_k = anc_k.masked_fill(anc_mask[:, None], 0)
-            anc_v = anc_feat_t.masked_fill(anc_mask[:, None], 0)
-            k_raw = torch.cat((k_raw, anc_k[:, None, :]), dim=1)
-            v_raw = torch.cat((v_raw, anc_v[:, None, :]), dim=1)
-            safe_masks = torch.cat((safe_masks, anc_mask[:, None]), dim=1)
-            if q_seq is not None and anc_qual is not None:
-                aq = anc_qual.to(device=q_seq.device, dtype=q_seq.dtype)
-                if aq.shape[-1] < q_seq.shape[-1]:
-                    aq = F.pad(aq, (0, q_seq.shape[-1] - aq.shape[-1]))
-                q_seq = torch.cat((q_seq, aq[:, None, :q_seq.shape[-1]]), dim=1)
-
-        k_eff = k_raw.shape[1]
-        nh, hd = self.pair_hist_heads, self.pair_hist_head_dim
-        k_proj = self.pair_hist_k(k_raw).reshape(m, k_eff, nh, hd)
-        v_proj = self.pair_hist_v(v_raw).reshape(m, k_eff, nh, hd)
-        q_bias = None
-        if (self.use_memory_read_quality and self.temporal_encoder is not None
-                and hasattr(self.temporal_encoder, "quality_bias") and q_seq is not None):
-            q_in = q_seq.to(dtype=h.dtype)
-            if q_in.shape[-1] < 7:
-                q_in = F.pad(q_in, (0, 7 - q_in.shape[-1]))
-            q_bias = self.temporal_encoder.quality_bias(q_in[..., :7]).float().clamp(-6.0, 2.0).permute(0, 2, 1)
-
-        scale = hd ** -0.5
-        num_edges = len(di)
-        w_q = self.pair_hist_q.weight
-        q_d = F.linear(d, w_q[:, :dim])
-        q_all = (q_d[di] + F.linear(h, w_q[:, dim:], self.pair_hist_q.bias)).reshape(num_edges, nh, hd)
-
-        counts = torch.bincount(ti, minlength=m)
-        max_c = int(counts.max().item())
-        perm = torch.argsort(ti, stable=True)
-        ti_sorted = ti[perm]
-        offsets = counts.cumsum(0) - counts
-        slots = torch.empty_like(perm)
-        slots[perm] = torch.arange(num_edges, device=ti.device, dtype=torch.long) - offsets[ti_sorted]
-
-        if max_c <= 8 or m <= 16:
-            flat = ti * max_c + slots
-            q_buf = q_all.new_zeros((m * max_c, nh, hd))
-            q_buf[flat] = q_all
-            q_g = q_buf.view(m, max_c, nh, hd).transpose(1, 2)
-            logits = (q_g.float() @ k_proj.permute(0, 2, 3, 1).float()) * scale
-            if q_bias is not None:
-                logits = logits + q_bias[:, :, None, :]
-            attn = logits.masked_fill(safe_masks[:, None, None, :], -torch.inf).softmax(dim=-1)
-            if valid_row is not None:
-                attn = attn * valid_row.float()[:, None, None, None]
-            ctx_all = (attn @ v_proj.transpose(1, 2).float()).transpose(1, 2).reshape(m * max_c, dim)[flat].to(h.dtype)
-        else:
-            bounds = []
-            lo, hi = 0, 4
-            while lo < max_c:
-                bounds.append((lo, min(hi, max_c)))
-                lo = hi
-                hi *= 2
-            out_parts, idx_parts = [], []
-            trk_to_local = torch.empty((m,), dtype=torch.long, device=ti.device)
-            for lo_b, hi_b in bounds:
-                trk_b = ((counts > lo_b) & (counts <= hi_b)).nonzero(as_tuple=True)[0]
-                if len(trk_b) == 0:
-                    continue
-                mb = int(len(trk_b))
-                cap_b = int(counts[trk_b].max().item())
-                trk_to_local.fill_(-1)
-                trk_to_local[trk_b] = torch.arange(mb, device=ti.device, dtype=torch.long)
-                edge_local_t = trk_to_local[ti]
-                edge_idx = (edge_local_t >= 0).nonzero(as_tuple=True)[0]
-                flat_b = edge_local_t[edge_idx] * cap_b + slots[edge_idx]
-                q_buf = q_all.new_zeros((mb * cap_b, nh, hd))
-                q_buf[flat_b] = q_all[edge_idx]
-                q_b = q_buf.view(mb, cap_b, nh, hd).transpose(1, 2)
-                k_b = k_proj[trk_b].permute(0, 2, 3, 1)
-                v_b = v_proj[trk_b].transpose(1, 2)
-                logits_b = (q_b.float() @ k_b.float()) * scale
-                if q_bias is not None:
-                    logits_b = logits_b + q_bias[trk_b][:, :, None, :]
-                attn_b = logits_b.masked_fill(safe_masks[trk_b][:, None, None, :], -torch.inf).softmax(dim=-1)
-                if valid_row is not None:
-                    attn_b = attn_b * valid_row[trk_b].float()[:, None, None, None]
-                ctx_b = (attn_b @ v_b.float()).transpose(1, 2).reshape(mb * cap_b, dim)[flat_b].to(h.dtype)
-                out_parts.append(ctx_b)
-                idx_parts.append(edge_idx)
-            if len(out_parts) == 1:
-                ctx_all = out_parts[0]
-            else:
-                all_idx = torch.cat(idx_parts, dim=0)
-                inv = torch.argsort(all_idx)
-                ctx_all = torch.cat(out_parts, dim=0)[inv]
-        return h + self.drop(self.pair_hist_out(self.pair_hist_norm(ctx_all)))
-
-    def _apply_pair_history_cross_attn(self, d, h, di, ti, memory):
-        """Sparse detection-conditioned cross-attention from candidate edges (j, i) into track i's L2 history."""
-        if not self.use_pair_history_cross_attn or len(di) == 0 or not len(memory["queries"]):
-            return h
-        features = memory["features"]
-        if features.shape[1] == 0:
-            return h
-        masks = memory["masks"]
-        times = memory["times"]
-        ct = torch.as_tensor(memory["current_time"], device=times.device, dtype=torch.float32)
-        q_seq = memory.get("qualities")
-        anc_feat = memory.get("anchor_features") if self.use_memory_clean_anchor else None
-        anc_time = memory.get("anchor_times") if anc_feat is not None else None
-        anc_valid = memory.get("anchor_valid") if anc_feat is not None else None
-        anc_qual = memory.get("anchor_qualities") if anc_feat is not None else None
-        all_valid = bool(memory.get("all_valid", False))
-        if self.training and torch.is_grad_enabled() and bool(self.config.get("PAIR_HIST_CKPT", False)):
-            return _grad_checkpoint(
-                lambda d_, h_, di_, ti_, f_, m_, tm_, ct_, qs_, af_, at_, av_, aq_: self._pair_history_cross_attn_tensors(
-                    d_, h_, di_, ti_, f_, m_, tm_, ct_, qs_, af_, at_, av_, aq_, all_valid,
-                ),
-                d, h, di, ti, features, masks, times, ct, q_seq, anc_feat, anc_time, anc_valid, anc_qual,
-                use_reentrant=False,
-            )
-        return self._pair_history_cross_attn_tensors(
-            d, h, di, ti, features, masks, times, ct, q_seq, anc_feat, anc_time, anc_valid, anc_qual, all_valid,
-        )
-
-    def _pair_reid_delta(self, det_features, det_boxes, t, det_reid, memory, di, ti,
-                         det_stream_ids=None, track_stream_ids=None):
-        """Optional Table-3 negative-control online ReID pair fusion (off by default)."""
-        n_det, n_trk = len(det_features), len(t)
-        trk_proto = memory.get("reid_protos")
-        trk_counts = memory.get("reid_counts")
-        if trk_proto is None or len(trk_proto) != n_trk:
-            trk_proto = det_reid.new_zeros((n_trk, det_reid.shape[-1]), dtype=torch.float32)
-            trk_counts = det_reid.new_zeros((n_trk,), dtype=torch.float32)
-        trk_reid_valid = trk_counts > 0
-        if n_det == 0 or n_trk == 0:
-            return None, None
-        batched = det_stream_ids is not None and track_stream_ids is not None
-        if batched:
-            same_dt = det_stream_ids[:, None] == track_stream_ids[None, :]
-            same_dd = det_stream_ids[:, None] == det_stream_ids[None, :]
-            pair_valid = trk_reid_valid[None, :] & same_dt
-        else:
-            same_dt = same_dd = None
-            pair_valid = trk_reid_valid[None, :].expand(n_det, n_trk)
-        reid_sim = (det_reid.float() @ trk_proto.float().T) * pair_valid.float()
-        if n_trk >= 2:
-            top2_row = reid_sim.masked_fill(~pair_valid, -1e4).topk(2, dim=1).values
-            row_margin = torch.where(pair_valid.sum(dim=1) >= 2, (top2_row[:, 0] - top2_row[:, 1]).clamp_min(0.0),
-                                     reid_sim.new_zeros((n_det,)))
-        else:
-            row_margin = reid_sim.new_zeros((n_det,))
-        if n_det >= 2:
-            masked_col = reid_sim.masked_fill(~same_dt, -1e4) if batched else reid_sim
-            top2_col = masked_col.topk(2, dim=0).values
-            col_has2 = (same_dt.sum(dim=0) >= 2) if batched else torch.ones(n_trk, dtype=torch.bool, device=reid_sim.device)
-            col_margin = torch.where(col_has2 & trk_reid_valid, (top2_col[0] - top2_col[1]).clamp_min(0.0),
-                                     reid_sim.new_zeros((n_trk,)))
-            iou_mat = pairwise_box_iou(det_boxes)
-            if batched:
-                iou_mat = iou_mat.masked_fill(~same_dd, 0.0)
-            iou_mat.fill_diagonal_(0.0)
-            max_other_iou = iou_mat.amax(dim=1)
-        else:
-            col_margin = reid_sim.new_zeros((n_trk,))
-            max_other_iou = reid_sim.new_zeros((n_det,))
-        proto_conf = torch.log1p(trk_counts.float()) / math.log(31.0)
-        reid_pair = torch.stack((
-            reid_sim[di, ti], row_margin[di], col_margin[ti],
-            max_other_iou[di], proto_conf[ti],
-        ), dim=-1)
-        return self.pair_reid(reid_pair.to(det_features.dtype)), max_other_iou
-
     def forward(self, det_features, det_boxes, det_scores, memory, forced_pairs=None, det_reid=None,
                 *, det_stream_ids=None, track_stream_ids=None):
+        del det_reid
         if det_features.ndim != 2 or det_features.shape[-1] != self.hidden_dim:
             raise ValueError("det_features must have shape [N, DETR_HIDDEN_DIM]")
         if det_boxes.shape != (len(det_features), 4) or det_scores.shape != (len(det_features),):
@@ -689,7 +504,7 @@ class StrataMOT(nn.Module):
         det_boxes = det_boxes.float()
         d = self._encode_detections(det_features, det_boxes, det_scores)
         last_idx = last_valid_indices(memory["masks"]) if len(memory["queries"]) else None
-        t, motion_boxes, logvar, last_box, track_gap = self._track_nodes(memory, last_idx=last_idx, return_aux=True)
+        t, motion_boxes, last_box, track_gap, hist_pack = self._track_nodes(memory, last_idx=last_idx, return_aux=True)
         t = self.drop(t)
 
         geometry = pair_geometry(det_boxes[:, None], motion_boxes[None])
@@ -704,20 +519,14 @@ class StrataMOT(nn.Module):
         )
         di, ti = pairs.unbind(-1)
         pair_in = self._build_pair_features(
-            d, t, det_boxes, det_scores, motion_boxes, last_box, track_gap, memory, di, ti, geometry[di, ti]
+            d, t, det_boxes, motion_boxes, last_box, track_gap, memory, di, ti, geometry[di, ti]
         )
 
-        max_other_iou = None
-        if self.use_pair_reid and det_reid is not None:
-            reid_delta, max_other_iou = self._pair_reid_delta(
-                det_features, det_boxes, t, det_reid, memory, di, ti, det_stream_ids, track_stream_ids
-            )
-            if reid_delta is not None:
-                pair_in = pair_in + reid_delta
-
         h = self.drop(self.pair_norm(pair_in))
-        h = self._apply_pair_history_cross_attn(d, h, di, ti, memory)
-        d, t, h = self._run_decoder_layers(d, t, h, pairs, det_stream_ids=det_stream_ids, track_stream_ids=track_stream_ids)
+        d, t, h = self._run_decoder_layers(
+            d, t, h, pairs, det_boxes, hist_pack,
+            det_stream_ids=det_stream_ids, track_stream_ids=track_stream_ids,
+        )
 
         assoc = coarse.new_full(coarse.shape, -torch.inf)
         if len(pairs):
@@ -734,29 +543,26 @@ class StrataMOT(nn.Module):
         birth = self.birth_head(torch.cat(birth_inputs, -1))[:, 0]
         miss = self.miss_head(torch.cat(miss_inputs, -1))[:, 0]
 
-        out = dict(
+        return dict(
             assoc_logits=assoc, birth_logits=birth, miss_logits=miss,
             pair_indices=pairs, pair_features=h, det_nodes=d, track_nodes=t,
-            motion_boxes=motion_boxes, motion_log_variance=logvar,
+            motion_boxes=motion_boxes,
             coarse_logits=coarse, candidate_mask=candidate_mask,
             natural_candidate_mask=natural_mask,
         )
-        if max_other_iou is not None and det_stream_ids is None:
-            out["det_max_other_iou"] = max_other_iou.detach()
-        return out
 
     def forward_batched_frames(self, det_features, det_boxes, det_scores, memory,
                                det_counts, track_counts, forced_pairs=None):
         """O(S * N_max * M_max) multi-frame batched forward sharing exact weights/math with forward()."""
-        if self.use_pair_reid:
-            raise ValueError("USE_PAIR_REID=True (Table-3 online fusion control) requires TRAIN_MODE='sequential'")
         device = det_features.device
-        det_counts_t = torch.as_tensor(det_counts, dtype=torch.long, device=device)
-        track_counts_t = torch.as_tensor(track_counts, dtype=torch.long, device=device)
-        num_streams = int(len(det_counts_t))
+        det_counts_list = det_counts.tolist() if torch.is_tensor(det_counts) else [int(c) for c in det_counts]
+        track_counts_list = track_counts.tolist() if torch.is_tensor(track_counts) else [int(c) for c in track_counts]
+        det_counts_t = torch.tensor(det_counts_list, dtype=torch.long, device=device)
+        track_counts_t = torch.tensor(track_counts_list, dtype=torch.long, device=device)
+        num_streams = len(det_counts_list)
         n_tot = int(len(det_features))
         m_tot = int(len(memory["queries"]))
-        if int(det_counts_t.sum().item()) != n_tot or int(track_counts_t.sum().item()) != m_tot:
+        if sum(det_counts_list) != n_tot or sum(track_counts_list) != m_tot:
             raise ValueError("det_counts / track_counts must sum to flat tensor lengths")
 
         det_offsets = torch.cumsum(det_counts_t, dim=0) - det_counts_t
@@ -770,11 +576,11 @@ class StrataMOT(nn.Module):
         det_boxes = det_boxes.float()
         d = self._encode_detections(det_features, det_boxes, det_scores)
         last_idx = last_valid_indices(memory["masks"]) if m_tot else None
-        t, motion_boxes, logvar, last_box, track_gap = self._track_nodes(memory, last_idx=last_idx, return_aux=True)
+        t, motion_boxes, last_box, track_gap, hist_pack = self._track_nodes(memory, last_idx=last_idx, return_aux=True)
         t = self.drop(t)
 
-        n_max = int(det_counts_t.amax().item()) if num_streams else 0
-        m_max = int(track_counts_t.amax().item()) if num_streams else 0
+        n_max = max(det_counts_list) if num_streams else 0
+        m_max = max(track_counts_list) if num_streams else 0
         valid_d_pad = torch.arange(n_max, device=device)[None, :] < det_counts_t[:, None]
         valid_t_pad = torch.arange(m_max, device=device)[None, :] < track_counts_t[:, None]
         valid_pair_pad = valid_d_pad[:, :, None] & valid_t_pad[:, None, :]
@@ -833,14 +639,19 @@ class StrataMOT(nn.Module):
             iou_pad = d.new_zeros((num_streams, n_max, m_max), dtype=torch.float32)
             edge_s = edge_dl = edge_tl = di = ti = torch.empty((0,), dtype=torch.long, device=device)
             pairs = torch.empty((0, 2), dtype=torch.long, device=device)
-            pair_geom = d.new_empty((0, 5), dtype=torch.float32)
+            pair_geom = d.new_empty((0, 6), dtype=torch.float32)
 
         pair_in = self._build_pair_features(
-            d, t, det_boxes, det_scores, motion_boxes, last_box, track_gap, memory, di, ti, pair_geom
+            d, t, det_boxes, motion_boxes, last_box, track_gap, memory, di, ti, pair_geom
         )
         h = self.drop(self.pair_norm(pair_in))
-        h = self._apply_pair_history_cross_attn(d, h, di, ti, memory)
-        d, t, h = self._run_decoder_layers(d, t, h, pairs, det_stream_ids=det_stream_ids, track_stream_ids=track_stream_ids)
+        det_pack = build_group_pack(det_stream_ids, counts_list=det_counts_list) if self.decoder_node_self_attn else None
+        track_pack = build_group_pack(track_stream_ids, counts_list=track_counts_list) if self.decoder_node_self_attn else None
+        d, t, h = self._run_decoder_layers(
+            d, t, h, pairs, det_boxes, hist_pack,
+            det_stream_ids=det_stream_ids, track_stream_ids=track_stream_ids,
+            det_pack=det_pack, track_pack=track_pack,
+        )
 
         assoc_pad = coarse_pad.new_full(coarse_pad.shape, -torch.inf)
         if len(pairs):
@@ -867,7 +678,6 @@ class StrataMOT(nn.Module):
             birth_logits=birth,
             miss_logits=miss,
             motion_boxes=motion_boxes,
-            motion_log_variance=logvar,
             pair_indices=pairs,
             det_nodes=d,
             track_nodes=t,
@@ -876,6 +686,3 @@ class StrataMOT(nn.Module):
             det_counts=det_counts_t,
             track_counts=track_counts_t,
         )
-
-
-OursTracker = StrataMOT

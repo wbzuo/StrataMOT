@@ -1,3 +1,0 @@
-# Zero-retraining Hungarian assignment control on top of StrataMOT SportsMOT (default is official object-max).
-SUPER_CONFIG_PATH: ./configs/stratamot/sportsmot.yaml
-ASSIGNMENT_PROTOCOL: hungarian
